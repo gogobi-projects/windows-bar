@@ -13,6 +13,21 @@ sealed partial class Shelf
 
     GraphicsPath railPath;
     GraphicsPath gripPath;
+    Pen gripPen;
+    Matrix translateMatrix;
+    bool dockDisposedHooked;
+    Rectangle dragStrip;
+    Rectangle lastArrangeArea;
+    double lastArrangeS = double.NaN;
+    int lastArrangeCards = -1;
+    Edge lastArrangeEdge;
+    float lastArrangeOpen = -1f;
+    Rectangle lastRailRect;
+    float lastThickness = -1f;
+    float lastArmT = -1f;
+    int lastCornerIndex = -2;
+    int lastStraightEdge = -1;
+    double lastStraightU = double.NaN;
 
     double AreaWidth { get { return Math.Max(1.0, area.Width); } }
     double AreaHeight { get { return Math.Max(1.0, area.Height); } }
@@ -329,55 +344,245 @@ sealed partial class Shelf
         return path;
     }
 
-    Rectangle ComputePanelScreenRect(float railThick, int cards, float open)
+    void EnsureDockCleanupHooked()
     {
-        if (cards <= 0 || open <= 0.001f) return Rectangle.Empty;
+        if (!dockDisposedHooked) {
+            dockDisposedHooked = true;
+            Disposed += OnDockDisposed;
+        }
+    }
+
+    void OnDockDisposed(object sender, EventArgs e)
+    {
+        DisposeDockResources();
+    }
+
+    void DisposeDockResources()
+    {
+        if (railPath != null) { railPath.Dispose(); railPath = null; }
+        if (gripPath != null) { gripPath.Dispose(); gripPath = null; }
+        if (gripPen != null) { gripPen.Dispose(); gripPen = null; }
+        if (translateMatrix != null) { translateMatrix.Dispose(); translateMatrix = null; }
+        lastStraightEdge = -1;
+        lastStraightU = double.NaN;
+    }
+
+    bool TryGetStraightCollapsedEdge(double s, float thickness, out int straightEdge, out double straightU)
+    {
+        double w = AreaWidth, h = AreaHeight;
+        double minDim = Math.Min(w, h);
+        double maxLen = Math.Min(RailLength, minDim * 1.5);
+        double t = Math.Min(thickness, minDim * 0.45);
+        if (maxLen - 2.0 * t < 1.0) {
+            straightEdge = -1;
+            straightU = double.NaN;
+            return false;
+        }
+        double half = maxLen * 0.5;
+        double clearance = Math.Max(half, GripHalfLength + thickness) + 0.01;
+        LocatePerimeter(s, out straightEdge, out straightU);
+        double edgeLen = EdgeLen(straightEdge);
+        if (straightU >= clearance && straightU <= edgeLen - clearance)
+            return true;
+        straightEdge = -1;
+        straightU = double.NaN;
+        return false;
+    }
+
+    RectangleF RailBoundsForEdge(int e, double startU, double endU, double t)
+    {
+        double len = EdgeLen(e);
+        double uA = Math.Max(0.0, Math.Min(len, startU));
+        double uB = Math.Max(uA, Math.Min(len, endU));
+        switch (e & 3) {
+            case 0: return RectangleF.FromLTRB((float)(area.Left + uA), area.Top, (float)(area.Left + uB), (float)(area.Top + t));
+            case 1: return RectangleF.FromLTRB((float)(area.Right - t), (float)(area.Top + uA), area.Right, (float)(area.Top + uB));
+            case 2: return RectangleF.FromLTRB((float)(area.Right - uB), (float)(area.Bottom - t), (float)(area.Right - uA), area.Bottom);
+            default: return RectangleF.FromLTRB(area.Left, (float)(area.Bottom - uB), (float)(area.Left + t), (float)(area.Bottom - uA));
+        }
+    }
+
+    void ComputeCollapsedRailInfo(double s, float thickness, out RectangleF railBounds, out int cornerIndex)
+    {
+        double w = AreaWidth, h = AreaHeight;
+        double maxLen = Math.Min(RailLength, Math.Min(w, h) * 1.5);
+        double t = Math.Min(thickness, Math.Min(w, h) * 0.45);
+        double half = maxLen * 0.5;
+        double coreLen = Math.Max(1.0, maxLen - 2.0 * t);
+
+        int e0;
+        double u0;
+        LocatePerimeter(s - (half - t), out e0, out u0);
+        double rem0 = EdgeLen(e0) - u0;
+
+        if (coreLen <= rem0) {
+            double u1 = u0 + coreLen;
+            railBounds = RailBoundsForEdge(e0, u0 - t, u1 + t, t);
+            cornerIndex = -1;
+            return;
+        }
+
+        int e1 = (e0 + 1) & 3;
+        double u1c = Math.Min(EdgeLen(e1), coreLen - rem0);
+        double spanPrev = Math.Max(t, Math.Min(EdgeLen(e0), rem0 + t));
+        double spanNext = Math.Max(t, Math.Min(EdgeLen(e1), u1c + t));
+
+        switch (e1) {
+            case 0: railBounds = RectangleF.FromLTRB(area.Left, area.Top, (float)(area.Left + spanNext), (float)(area.Top + spanPrev)); break;
+            case 1: railBounds = RectangleF.FromLTRB((float)(area.Right - spanPrev), area.Top, area.Right, (float)(area.Top + spanNext)); break;
+            case 2: railBounds = RectangleF.FromLTRB((float)(area.Right - spanNext), (float)(area.Bottom - spanPrev), area.Right, area.Bottom); break;
+            default: railBounds = RectangleF.FromLTRB(area.Left, (float)(area.Bottom - spanNext), (float)(area.Left + spanPrev), area.Bottom); break;
+        }
+
+        cornerIndex = (railBounds.Width > t + 1.0 && railBounds.Height > t + 1.0) ? e1 : -1;
+    }
+
+    RectangleF ComputeExpandedRect(RectangleF railBounds, int cards)
+    {
         bool vertical = edge == Edge.Left || edge == Edge.Right;
         int fullW = vertical ? 140 : 16 + 124 * cards;
         int fullH = vertical ? 16 + 134 * cards : 150;
+        int inset = (int)Math.Round(RailThickness);
+        int totalW = Math.Min(area.Width, vertical ? fullW + inset : fullW);
+        int totalH = Math.Min(area.Height, vertical ? fullH : fullH + inset);
+        if (totalW <= 0 || totalH <= 0) return RectangleF.Empty;
 
-        int curW, curH;
-        if (vertical) {
-            int startH = Math.Min(112, fullH);
-            curW = (int)Math.Round(fullW * open);
-            curH = startH + (int)Math.Round((fullH - startH) * open);
-        } else {
-            int startW = Math.Min(112, fullW);
-            curW = startW + (int)Math.Round((fullW - startW) * open);
-            curH = (int)Math.Round(fullH * open);
-        }
-        if (curW <= 0 || curH <= 0) return Rectangle.Empty;
-
-        int inset = (int)Math.Round(railThick);
         int x, y;
         if (!vertical) {
             int cx = area.Left + (int)Math.Round(fraction * area.Width);
-            x = Math.Max(area.Left, Math.Min(area.Right - curW, cx - curW / 2));
-            if (edge == Edge.Top) y = Math.Min(area.Bottom - curH, area.Top + inset);
-            else y = Math.Max(area.Top, area.Bottom - inset - curH);
+            x = Math.Max(area.Left, Math.Min(area.Right - totalW, cx - totalW / 2));
+            if (railBounds.Left <= area.Left + 0.5f && x > area.Left) x = area.Left;
+            else if (railBounds.Right >= area.Right - 0.5f && x + totalW < area.Right) x = area.Right - totalW;
+            y = edge == Edge.Top ? area.Top : area.Bottom - totalH;
         } else {
             int cy = area.Top + (int)Math.Round(fraction * area.Height);
-            y = Math.Max(area.Top, Math.Min(area.Bottom - curH, cy - curH / 2));
-            if (edge == Edge.Left) x = Math.Min(area.Right - curW, area.Left + inset);
-            else x = Math.Max(area.Left, area.Right - inset - curW);
+            y = Math.Max(area.Top, Math.Min(area.Bottom - totalH, cy - totalH / 2));
+            if (railBounds.Top <= area.Top + 0.5f && y > area.Top) y = area.Top;
+            else if (railBounds.Bottom >= area.Bottom - 0.5f && y + totalH < area.Bottom) y = area.Bottom - totalH;
+            x = edge == Edge.Left ? area.Left : area.Right - totalW;
         }
-        return new Rectangle(x, y, curW, curH);
+        return new RectangleF(x, y, totalW, totalH);
     }
 
-    static GraphicsPath BuildRoundedPanel(Rectangle r, int diameter)
+    static GraphicsPath BuildEdgeFlushRoundedRect(RectangleF r, Rectangle bounds, float radius)
     {
-        var p = new GraphicsPath();
-        int d = Math.Min(diameter, Math.Min(r.Width, r.Height));
-        if (d <= 1) {
-            p.AddRectangle(r);
-            return p;
+        var path = new GraphicsPath();
+        if (r.Width <= 1f || r.Height <= 1f) {
+            path.AddRectangle(r);
+            return path;
         }
-        p.AddArc(r.Left, r.Top, d, d, 180, 90);
-        p.AddArc(r.Right - d, r.Top, d, d, 270, 90);
-        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-        p.AddArc(r.Left, r.Bottom - d, d, d, 90, 90);
-        p.CloseFigure();
-        return p;
+        const float eps = 0.5f;
+        bool flushL = r.Left <= bounds.Left + eps;
+        bool flushT = r.Top <= bounds.Top + eps;
+        bool flushR = r.Right >= bounds.Right - eps;
+        bool flushB = r.Bottom >= bounds.Bottom - eps;
+
+        float rTL = (flushL || flushT) ? 0f : Math.Min(radius, Math.Min(flushR ? r.Width : r.Width * 0.5f, flushB ? r.Height : r.Height * 0.5f));
+        float rTR = (flushR || flushT) ? 0f : Math.Min(radius, Math.Min(flushL ? r.Width : r.Width * 0.5f, flushB ? r.Height : r.Height * 0.5f));
+        float rBR = (flushR || flushB) ? 0f : Math.Min(radius, Math.Min(flushL ? r.Width : r.Width * 0.5f, flushT ? r.Height : r.Height * 0.5f));
+        float rBL = (flushL || flushB) ? 0f : Math.Min(radius, Math.Min(flushR ? r.Width : r.Width * 0.5f, flushT ? r.Height : r.Height * 0.5f));
+
+        if (rTL <= 0.5f) rTL = 0f;
+        if (rTR <= 0.5f) rTR = 0f;
+        if (rBR <= 0.5f) rBR = 0f;
+        if (rBL <= 0.5f) rBL = 0f;
+
+        if (rTL == 0f && rTR == 0f && rBR == 0f && rBL == 0f) {
+            path.AddRectangle(r);
+            return path;
+        }
+
+        if (r.Right - rTR > r.Left + rTL + 0.05f)
+            path.AddLine(r.Left + rTL, r.Top, r.Right - rTR, r.Top);
+        if (rTR > 0f)
+            path.AddArc(r.Right - 2f * rTR, r.Top, 2f * rTR, 2f * rTR, 270f, 90f);
+
+        if (r.Bottom - rBR > r.Top + rTR + 0.05f)
+            path.AddLine(r.Right, r.Top + rTR, r.Right, r.Bottom - rBR);
+        if (rBR > 0f)
+            path.AddArc(r.Right - 2f * rBR, r.Bottom - 2f * rBR, 2f * rBR, 2f * rBR, 0f, 90f);
+
+        if (r.Right - rBR > r.Left + rBL + 0.05f)
+            path.AddLine(r.Right - rBR, r.Bottom, r.Left + rBL, r.Bottom);
+        if (rBL > 0f)
+            path.AddArc(r.Left, r.Bottom - 2f * rBL, 2f * rBL, 2f * rBL, 90f, 90f);
+
+        if (r.Bottom - rBL > r.Top + rTL + 0.05f)
+            path.AddLine(r.Left, r.Bottom - rBL, r.Left, r.Top + rTL);
+        if (rTL > 0f)
+            path.AddArc(r.Left, r.Top, 2f * rTL, 2f * rTL, 180f, 90f);
+
+        path.CloseFigure();
+        return path;
+    }
+
+    static PointF CornerPt(float cx, float cy, float sx, float sy, float ix, float iy)
+    {
+        return new PointF(cx + sx * ix, cy + sy * iy);
+    }
+
+    static PointF LerpPt(PointF a, PointF b, float t)
+    {
+        return new PointF(a.X + (b.X - a.X) * t, a.Y + (b.Y - a.Y) * t);
+    }
+
+    static GraphicsPath BuildCornerMorphPath(RectangleF r, int cornerIndex, float radius, float tArm)
+    {
+        float cx = (cornerIndex == 0 || cornerIndex == 3) ? r.Left : r.Right;
+        float cy = (cornerIndex == 0 || cornerIndex == 1) ? r.Top : r.Bottom;
+        float sx = (cornerIndex == 0 || cornerIndex == 3) ? 1f : -1f;
+        float sy = (cornerIndex == 0 || cornerIndex == 1) ? 1f : -1f;
+
+        float rad = Math.Min(radius, Math.Min(r.Width, r.Height) * 0.45f);
+        float armW = rad + (r.Width - rad) * tArm;
+        float armH = rad + (r.Height - rad) * tArm;
+        float dX = r.Width - armW;
+        float dY = r.Height - armH;
+
+        var path = new GraphicsPath();
+        PointF pTopRight = CornerPt(cx, cy, sx, sy, r.Width, 0f);
+        PointF pCorner = CornerPt(cx, cy, sx, sy, 0f, 0f);
+        PointF pBotLeft = CornerPt(cx, cy, sx, sy, 0f, r.Height);
+
+        path.AddLine(pTopRight, pCorner);
+        path.AddLine(pCorner, pBotLeft);
+
+        if (dX > rad && dY > rad) {
+            if (armW > rad + 0.05f)
+                path.AddLine(pBotLeft, CornerPt(cx, cy, sx, sy, armW - rad, r.Height));
+            path.AddBezier(
+                CornerPt(cx, cy, sx, sy, armW - rad, r.Height),
+                CornerPt(cx, cy, sx, sy, armW - rad * 0.4477f, r.Height),
+                CornerPt(cx, cy, sx, sy, armW, r.Height - rad * 0.4477f),
+                CornerPt(cx, cy, sx, sy, armW, r.Height - rad));
+            PointF inner = CornerPt(cx, cy, sx, sy, armW, armH);
+            path.AddLine(CornerPt(cx, cy, sx, sy, armW, r.Height - rad), inner);
+            path.AddLine(inner, CornerPt(cx, cy, sx, sy, r.Width - rad, armH));
+            path.AddBezier(
+                CornerPt(cx, cy, sx, sy, r.Width - rad, armH),
+                CornerPt(cx, cy, sx, sy, r.Width - rad * 0.4477f, armH),
+                CornerPt(cx, cy, sx, sy, r.Width, armH - rad * 0.4477f),
+                CornerPt(cx, cy, sx, sy, r.Width, armH - rad));
+            if (armH > rad + 0.05f)
+                path.AddLine(CornerPt(cx, cy, sx, sy, r.Width, armH - rad), pTopRight);
+        } else {
+            float ux = 1f - Math.Min(1f, Math.Max(0f, dX) / Math.Max(0.001f, rad));
+            float uy = 1f - Math.Min(1f, Math.Max(0f, dY) / Math.Max(0.001f, rad));
+            float u = Math.Min(ux, uy);
+            PointF endA = CornerPt(cx, cy, sx, sy, armW - rad, r.Height);
+            PointF endB = CornerPt(cx, cy, sx, sy, r.Width, armH - rad);
+            PointF inner = CornerPt(cx, cy, sx, sy, armW, armH);
+            PointF c1 = LerpPt(inner, CornerPt(cx, cy, sx, sy, r.Width - rad * 0.4477f, r.Height), u);
+            PointF c2 = LerpPt(inner, CornerPt(cx, cy, sx, sy, r.Width, r.Height - rad * 0.4477f), u);
+            if (armW > rad + 0.05f)
+                path.AddLine(pBotLeft, endA);
+            path.AddBezier(endA, c1, c2, endB);
+            if (armH > rad + 0.05f)
+                path.AddLine(endB, pTopRight);
+        }
+
+        path.CloseFigure();
+        return path;
     }
 
     static Rectangle EnclosingRect(RectangleF rf)
@@ -392,27 +597,113 @@ sealed partial class Shelf
 
     void Arrange()
     {
+        EnsureDockCleanupHooked();
         double s = Math.Round(EdgeToPerimeter(edge, fraction));
         int cards = Math.Max(0, Math.Min(3, CardCount));
         float clampedOpen = (float)Math.Max(0.0, Math.Min(1.0, openness));
+
+        if (railPath != null && lastArrangeArea == area && lastArrangeS == s &&
+            lastArrangeCards == cards && lastArrangeEdge == edge && lastArrangeOpen == clampedOpen) {
+            return;
+        }
+
+        bool morphing = cards > 0 && clampedOpen > 0.001f;
         float thickness = cards == 0
             ? RailThickness + (EmptyRailThickness - RailThickness) * clampedOpen
             : RailThickness;
 
-        GraphicsPath screenRail = BuildRailScreenPath(s, RailLength, thickness);
-        GraphicsPath screenGrip = BuildGripScreenPath(s, GripHalfLength, thickness * 0.5f);
-        Rectangle railScreenBounds = Rectangle.Intersect(EnclosingRect(screenRail.GetBounds()), area);
-        if (railScreenBounds.IsEmpty) railScreenBounds = EnclosingRect(screenRail.GetBounds());
+        GraphicsPath screenRail;
+        GraphicsPath screenGrip = null;
+        Rectangle totalBounds;
+        int cornerIndex = -1;
+        float armT = -1f;
+        int straightEdge = -1;
+        double straightU = double.NaN;
+        bool isStraight = false;
 
-        Rectangle panelScreenRect = cards > 0
-            ? ComputePanelScreenRect(RailThickness, cards, clampedOpen)
-            : Rectangle.Empty;
+        if (!morphing) {
+            if (railPath != null && cards == 0 && lastArrangeCards == 0 && lastArrangeArea == area &&
+                lastArrangeS == s && clampedOpen > 0f && clampedOpen < 1f &&
+                Math.Abs(thickness - lastThickness) < 0.25f) {
+                lastArrangeOpen = clampedOpen;
+                return;
+            }
+            isStraight = TryGetStraightCollapsedEdge(s, thickness, out straightEdge, out straightU);
+            if (isStraight && railPath != null && gripPath != null && Region != null &&
+                lastStraightEdge == straightEdge && lastArrangeArea == area &&
+                thickness == lastThickness && Bounds == lastRailRect) {
+                int du = (int)Math.Round(straightU - lastStraightU);
+                int dx = 0, dy = 0;
+                switch (straightEdge) {
+                    case 0: dx = du; break;
+                    case 1: dy = du; break;
+                    case 2: dx = -du; break;
+                    default: dy = -du; break;
+                }
+                Rectangle nextBounds = new Rectangle(lastRailRect.X + dx, lastRailRect.Y + dy, lastRailRect.Width, lastRailRect.Height);
+                if (dx != 0 || dy != 0)
+                    Location = nextBounds.Location;
+                bool visualChanged = clampedOpen != lastArrangeOpen || cards != lastArrangeCards;
+                lastArrangeS = s;
+                lastArrangeCards = cards;
+                lastArrangeEdge = edge;
+                lastArrangeOpen = clampedOpen;
+                lastRailRect = Bounds;
+                lastStraightU = straightU;
+                if (visualChanged)
+                    Invalidate();
+                return;
+            }
+            screenRail = BuildRailScreenPath(s, RailLength, thickness);
+            screenGrip = BuildGripScreenPath(s, GripHalfLength, thickness * 0.5f);
+            totalBounds = Rectangle.Intersect(EnclosingRect(screenRail.GetBounds()), area);
+            if (totalBounds.IsEmpty) totalBounds = EnclosingRect(screenRail.GetBounds());
+        } else {
+            RectangleF railBounds;
+            ComputeCollapsedRailInfo(s, RailThickness, out railBounds, out cornerIndex);
+            RectangleF expandedRect = ComputeExpandedRect(railBounds, cards);
+            RectangleF morphedRect;
+            if (expandedRect.IsEmpty) {
+                morphedRect = railBounds;
+            } else {
+                morphedRect = RectangleF.FromLTRB(
+                    railBounds.Left + (expandedRect.Left - railBounds.Left) * clampedOpen,
+                    railBounds.Top + (expandedRect.Top - railBounds.Top) * clampedOpen,
+                    railBounds.Right + (expandedRect.Right - railBounds.Right) * clampedOpen,
+                    railBounds.Bottom + (expandedRect.Bottom - railBounds.Bottom) * clampedOpen);
+            }
 
-        Rectangle totalBounds = panelScreenRect.IsEmpty
-            ? railScreenBounds
-            : Rectangle.Union(railScreenBounds, panelScreenRect);
+            totalBounds = Rectangle.Intersect(EnclosingRect(morphedRect), area);
+            if (totalBounds.IsEmpty) totalBounds = EnclosingRect(morphedRect);
 
-        Bounds = totalBounds;
+            if (cornerIndex >= 0 && clampedOpen < 0.30f) {
+                float u = clampedOpen / 0.30f;
+                armT = u * u * (3f - 2f * u);
+            } else {
+                cornerIndex = -1;
+                armT = 1f;
+            }
+
+            bool needGrip = clampedOpen < 0.18f;
+            if (railPath != null && lastArrangeArea == area && lastArrangeCards == cards &&
+                lastArrangeEdge == edge && lastArrangeS == s && totalBounds == lastRailRect &&
+                cornerIndex == lastCornerIndex && Math.Abs(armT - lastArmT) < 0.015f &&
+                !needGrip && gripPath == null && clampedOpen > 0.18f && clampedOpen < 1f) {
+                lastArrangeOpen = clampedOpen;
+                Invalidate();
+                return;
+            }
+
+            screenRail = cornerIndex >= 0
+                ? BuildCornerMorphPath(morphedRect, cornerIndex, RailThickness, armT)
+                : BuildEdgeFlushRoundedRect(morphedRect, area, RailThickness);
+
+            if (needGrip)
+                screenGrip = BuildGripScreenPath(s, GripHalfLength, RailThickness * 0.5f);
+        }
+
+        if (Bounds != totalBounds)
+            Bounds = totalBounds;
         if (Bounds.Width > totalBounds.Width || Bounds.Height > totalBounds.Height) {
             int fx = Math.Max(area.Left, Math.Min(area.Right - Bounds.Width, totalBounds.X));
             int fy = Math.Max(area.Top, Math.Min(area.Bottom - Bounds.Height, totalBounds.Y));
@@ -420,48 +711,40 @@ sealed partial class Shelf
         }
 
         Rectangle actualBounds = Bounds;
-        using (var translate = new Matrix()) {
-            translate.Translate(-actualBounds.X, -actualBounds.Y);
-            screenRail.Transform(translate);
-            screenGrip.Transform(translate);
-        }
+        if (translateMatrix == null) translateMatrix = new Matrix();
+        translateMatrix.Reset();
+        translateMatrix.Translate(-actualBounds.X, -actualBounds.Y);
+        screenRail.Transform(translateMatrix);
+        if (screenGrip != null)
+            screenGrip.Transform(translateMatrix);
 
         Rectangle clientBounds = new Rectangle(0, 0, actualBounds.Width, actualBounds.Height);
-        Rectangle clientGrip = Rectangle.Intersect(EnclosingRect(screenGrip.GetBounds()), clientBounds);
-        Rectangle clientRailBounds = Rectangle.Intersect(EnclosingRect(screenRail.GetBounds()), clientBounds);
-        grip = clientRailBounds.IsEmpty ? clientGrip : clientRailBounds;
+        int insetPx = Math.Min((int)Math.Round(RailThickness), (edge == Edge.Left || edge == Edge.Right) ? actualBounds.Width : actualBounds.Height);
 
-        body = panelScreenRect.IsEmpty
-            ? Rectangle.Empty
-            : new Rectangle(panelScreenRect.X - actualBounds.X, panelScreenRect.Y - actualBounds.Y, panelScreenRect.Width, panelScreenRect.Height);
-
-        var nextRegion = new Region(screenRail);
-        if (!body.IsEmpty && body.Width >= 2 && body.Height >= 2) {
-            using (var panelShape = BuildRoundedPanel(body, PanelCornerDiameter)) {
-                nextRegion.Union(panelShape);
-            }
-            // Bridge the narrow cusp where a rounded panel meets the rail interior
-            Rectangle bridge = Rectangle.Empty;
-            if (edge == Edge.Top || edge == Edge.Bottom) {
-                int bl = Math.Max(grip.Left + 16, body.Left);
-                int br = Math.Min(grip.Right - 16, body.Right);
-                if (br > bl) {
-                    int bt = edge == Edge.Top ? Math.Max(0, body.Top - 1) : Math.Max(0, body.Bottom - Math.Min(18, body.Height));
-                    int bb = edge == Edge.Top ? Math.Min(actualBounds.Height, body.Top + Math.Min(18, body.Height)) : Math.Min(actualBounds.Height, body.Bottom + 1);
-                    if (bb > bt) bridge = Rectangle.FromLTRB(bl, bt, br, bb);
-                }
+        if (!morphing) {
+            body = Rectangle.Empty;
+            dragStrip = clientBounds;
+            grip = clientBounds;
+        } else {
+            if (edge == Edge.Right) {
+                int split = Math.Max(0, actualBounds.Width - insetPx);
+                body = new Rectangle(0, 0, split, actualBounds.Height);
+                dragStrip = new Rectangle(split, 0, insetPx, actualBounds.Height);
+            } else if (edge == Edge.Left) {
+                body = new Rectangle(insetPx, 0, Math.Max(0, actualBounds.Width - insetPx), actualBounds.Height);
+                dragStrip = new Rectangle(0, 0, insetPx, actualBounds.Height);
+            } else if (edge == Edge.Top) {
+                body = new Rectangle(0, insetPx, actualBounds.Width, Math.Max(0, actualBounds.Height - insetPx));
+                dragStrip = new Rectangle(0, 0, actualBounds.Width, insetPx);
             } else {
-                int bt = Math.Max(grip.Top + 16, body.Top);
-                int bb = Math.Min(grip.Bottom - 16, body.Bottom);
-                if (bb > bt) {
-                    int bl = edge == Edge.Left ? Math.Max(0, body.Left - 1) : Math.Max(0, body.Right - Math.Min(18, body.Width));
-                    int br = edge == Edge.Left ? Math.Min(actualBounds.Width, body.Left + Math.Min(18, body.Width)) : Math.Min(actualBounds.Width, body.Right + 1);
-                    if (br > bl) bridge = Rectangle.FromLTRB(bl, bt, br, bb);
-                }
+                int split = Math.Max(0, actualBounds.Height - insetPx);
+                body = new Rectangle(0, 0, actualBounds.Width, split);
+                dragStrip = new Rectangle(0, split, actualBounds.Width, insetPx);
             }
-            if (!bridge.IsEmpty) nextRegion.Union(bridge);
+            grip = dragStrip;
         }
 
+        var nextRegion = new Region(screenRail);
         Region prevRegion = Region;
         Region = nextRegion;
         if (prevRegion != null) prevRegion.Dispose();
@@ -473,6 +756,23 @@ sealed partial class Shelf
         if (prevRail != null) prevRail.Dispose();
         if (prevGrip != null) prevGrip.Dispose();
 
+        lastArrangeArea = area;
+        lastArrangeS = s;
+        lastArrangeCards = cards;
+        lastArrangeEdge = edge;
+        lastArrangeOpen = clampedOpen;
+        lastRailRect = totalBounds;
+        lastThickness = thickness;
+        lastArmT = armT;
+        lastCornerIndex = cornerIndex;
+        if (!morphing && isStraight && actualBounds == totalBounds) {
+            lastStraightEdge = straightEdge;
+            lastStraightU = straightU;
+        } else {
+            lastStraightEdge = -1;
+            lastStraightU = double.NaN;
+        }
+
         Invalidate();
     }
 
@@ -481,33 +781,43 @@ sealed partial class Shelf
         animation.Stop();
         expanded = false;
         openness = 0;
-        area = Screen.FromPoint(pt).WorkingArea;
+        if (!area.Contains(pt))
+            area = Screen.FromPoint(pt).WorkingArea;
         UpdatePerimeterFromPoint(pt);
         Arrange();
     }
 
     void PaintRail(Graphics g)
     {
-        if (railPath == null) return;
-        GraphicsState state = g.Save();
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        using (var black = new SolidBrush(Color.Black)) {
-            g.FillPath(black, railPath);
+        if (railPath == null || gripPath == null) return;
+        int cards = CardCount;
+        int alpha;
+        if (cards > 0) {
+            double open = Math.Max(0.0, Math.Min(1.0, openness));
+            if (open >= 0.18) return;
+            alpha = (int)Math.Round(145.0 * (1.0 - open / 0.18));
+            if (alpha <= 0) return;
+        } else {
+            alpha = dropping ? 255 : 145;
         }
-        if (gripPath != null) {
-            Color gripColor = dropping ? Color.White : Color.FromArgb(145, 255, 255, 255);
-            using (var pen = new Pen(gripColor, 3f)) {
-                pen.StartCap = LineCap.Round;
-                pen.EndCap = LineCap.Round;
-                pen.LineJoin = LineJoin.Round;
-                g.DrawPath(pen, gripPath);
-            }
+
+        if (gripPen == null) {
+            gripPen = new Pen(Color.FromArgb(alpha, 255, 255, 255), 3f);
+            gripPen.StartCap = LineCap.Round;
+            gripPen.EndCap = LineCap.Round;
+            gripPen.LineJoin = LineJoin.Round;
+        } else {
+            Color c = Color.FromArgb(alpha, 255, 255, 255);
+            if (gripPen.Color != c) gripPen.Color = c;
         }
-        g.Restore(state);
+
+        g.DrawPath(gripPen, gripPath);
     }
 
     bool RailHit(Point p)
     {
+        if (!dragStrip.Contains(p)) return false;
+        if (CardCount > 0 && openness >= 0.999) return true;
         return railPath != null && railPath.IsVisible(p.X + 0.5f, p.Y + 0.5f);
     }
 }

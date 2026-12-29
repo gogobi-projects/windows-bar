@@ -1,6 +1,6 @@
 # File Bank
 
-A small black shelf for the edge of your Windows desktop. Drag the bar along an edge or leave it wrapped around a corner. Hover to browse monochrome previews and scroll to see more.
+A small black shelf for the edge of your Windows desktop. Drag the bar along an edge or leave it wrapped around a corner. Hover to browse colored icons on a black panel and scroll to see more.
 
 ## Build and run
 
@@ -17,8 +17,11 @@ Run `.\verify.ps1` from the same directory after building to check storage, drag
 ## Using the shelf
 
 - Drop files or folders on the bar, or click it and press **Ctrl+V** after copying items in Explorer.
-- Drag an icon back into Explorer to copy it out. **Ctrl+C** copies the selected item.
+- Drag an icon out to transfer the saved copy. A successful drop clears that entry from the bank. The original source stays untouched. Use **Ctrl+C** to keep the entry when copying out.
+- Drop onto the Desktop background to keep both copies when names match. For example, a second `Report.pdf` becomes `Report (2).pdf`. This behavior applies only to drags from File Bank.
 - Double-click to locate a saved copy. Right-click for more options or to exit.
+
+Windows may report that another app accepted a drop before it finishes copying. If that app later skips the transfer, right-click the shelf and choose **Restore removed** to recover a recent entry.
 
 File Bank stores independent copies in `FileBankData` beside the executable. Keep that directory when moving or updating the app. Deleting it removes the saved copies and dock position.
 

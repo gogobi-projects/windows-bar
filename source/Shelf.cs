@@ -1,8 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.Diagnostics;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -14,11 +14,16 @@ sealed partial class Shelf : Form
     enum Edge { Left, Right, Top, Bottom }
     enum Mode { Idle, Handle, Moving, File, Export }
 
+    const int WM_SETTINGCHANGE = 0x001A;
+    const int WM_DISPLAYCHANGE = 0x007E;
+    const int SPI_SETWORKAREA = 0x002F;
+
     Edge edge = Edge.Right;
     Mode mode;
     Rectangle area = Screen.PrimaryScreen.WorkingArea;
     double fraction = .43;
-    bool expanded, dropping, modal;
+    bool expanded, dropping, modal, desktopDrop;
+    DragDropEffects lastDragEffect;
     Point start;
     Rectangle grip, body;
     int first, selected = -1, hover = -1, wheel, pending;
@@ -26,12 +31,14 @@ sealed partial class Shelf : Form
     FileSystemInfo pressed;
     readonly Bank bank;
     readonly string settings;
-    readonly Timer timer = new Timer { Interval = 50 };
+    readonly string desktopDirectory = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+    readonly Timer timer = new Timer { Interval = 80 };
     readonly Timer animation = new Timer { Interval = 15 };
     readonly Stopwatch motion = new Stopwatch();
     double openness, origin;
     readonly ContextMenuStrip menu = new ContextMenuStrip();
-    DateTime leaveAt;
+    readonly HashSet<string> inFlight = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    long leaveAtTicks;
     Task queue = Task.FromResult(0);
 
     bool Vertical { get { return edge == Edge.Left || edge == Edge.Right; } }
@@ -65,6 +72,7 @@ sealed partial class Shelf : Form
         ShowInTaskbar = false;
         TopMost = DoubleBuffered = AllowDrop = true;
         BackColor = Color.Black;
+        SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.Opaque, true);
         if (File.Exists(settings)) {
             var a = File.ReadAllLines(settings);
             int side, pos;
@@ -81,42 +89,74 @@ sealed partial class Shelf : Form
             double elapsed = Math.Min(1, motion.Elapsed.TotalMilliseconds / (expanded ? 310 : 230));
             double eased = expanded ? 1 - Math.Pow(1 - elapsed, 3) : elapsed * elapsed * (3 - 2 * elapsed);
             openness = origin + ((expanded ? 1 : 0) - origin) * eased;
-            if (elapsed >= 1) { animation.Stop(); openness = expanded ? 1 : 0; }
+            if (elapsed >= 1) {
+                animation.Stop();
+                motion.Stop();
+                openness = expanded ? 1 : 0;
+            }
             Arrange();
+            Update();
         };
         timer.Tick += delegate {
+            if (!expanded && !dropping) {
+                timer.Stop();
+                return;
+            }
             if (mode != Mode.Idle || menu.Visible || modal || dropping) return;
             Point pt = PointToClient(Cursor.Position);
             if (Bounds.Contains(Cursor.Position) && (Region == null || Region.IsVisible(pt))) {
-                leaveAt = DateTime.Now.AddMilliseconds(400);
+                leaveAtTicks = DeadlineTicks(400);
                 return;
             }
-            if (expanded && DateTime.Now > leaveAt) Expand(false);
-            if (!expanded && Screen.FromRectangle(Bounds).WorkingArea != area) {
-                area = Screen.FromRectangle(Bounds).WorkingArea; Arrange();
-            }
+            if (expanded && Stopwatch.GetTimestamp() >= leaveAtTicks) Expand(false);
         };
-        timer.Start();
+        Task.Run(delegate {
+            try {
+                bank.CleanupArchive(TimeSpan.FromDays(7), 32);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        });
         FormClosing += (s, e) => {
             if (pending > 0 && e.CloseReason == CloseReason.UserClosing) {
                 e.Cancel = true;
                 ShowError("Finishing copies first.");
             }
         };
-        FormClosed += delegate { animation.Dispose(); timer.Dispose(); menu.Dispose(); };
+        FormClosed += delegate {
+            animation.Dispose();
+            timer.Dispose();
+            menu.Dispose();
+        };
     }
 
-    static GraphicsPath Rounded(Rectangle r, int d) {
-        var p = new GraphicsPath();
-        d = Math.Min(d, Math.Min(r.Width, r.Height));
-        if (d <= 0) { p.AddRectangle(r); return p; }
-        p.AddArc(r.Left, r.Top, d, d, 180, 90); p.AddArc(r.Right - d, r.Top, d, d, 270, 90);
-        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); p.AddArc(r.Left, r.Bottom - d, d, d, 90, 90);
-        p.CloseFigure(); return p;
+    static long DeadlineTicks(int milliseconds) {
+        return Stopwatch.GetTimestamp() + (Stopwatch.Frequency * milliseconds) / 1000;
+    }
+
+    protected override void OnPaintBackground(PaintEventArgs e) {
+        // OnPaint fills the full region with Color.Black; skipping redundant background erase keeps frames smooth.
+    }
+
+    protected override void WndProc(ref Message m) {
+        base.WndProc(ref m);
+        if (m.Msg == WM_DISPLAYCHANGE || (m.Msg == WM_SETTINGCHANGE && m.WParam.ToInt32() == SPI_SETWORKAREA)) {
+            if (IsHandleCreated && !IsDisposed) RefreshWorkingArea();
+        }
+    }
+
+    void RefreshWorkingArea() {
+        Rectangle nextArea = Screen.FromRectangle(Bounds).WorkingArea;
+        if (nextArea != area) {
+            area = nextArea;
+            Arrange();
+        }
     }
 
     void Expand(bool show) {
-        leaveAt = DateTime.Now.AddMilliseconds(450);
+        leaveAtTicks = DeadlineTicks(450);
+        if (show) timer.Start();
+        else timer.Stop();
         if (expanded == show) return;
         expanded = show; hover = -1;
         origin = openness;
@@ -131,7 +171,21 @@ sealed partial class Shelf : Form
     }
 
     void RefreshFiles() {
-        files = bank.Load(); Arrange(); first = 0; selected = hover = -1; Invalidate();
+        RefreshFiles(false);
+    }
+
+    void RefreshFiles(bool keepScroll) {
+        files = bank.Load();
+        Arrange();
+        if (keepScroll) {
+            int maxFirst = Math.Max(0, files.Length - CardCount);
+            if (first > maxFirst) first = maxFirst;
+            if (first < 0) first = 0;
+        } else {
+            first = 0;
+        }
+        selected = hover = -1;
+        Invalidate();
     }
 
     async void Import(string[] paths) {
@@ -145,12 +199,37 @@ sealed partial class Shelf : Form
             foreach (var path in paths) {
                 try { bank.Add(path); }
                 catch (Exception ex) { errors++; error = ex.Message; }
-                BeginInvoke((Action)delegate { pending--; Invalidate(); });
+                if (!IsDisposed) BeginInvoke((Action)delegate { pending--; Invalidate(); });
             }
         });
         await queue;
-        RefreshFiles();
+        if (IsDisposed) return;
+        RefreshFiles(false);
         if (errors > 0) ShowError(errors + " item(s) skipped.\n" + error);
+    }
+
+    async void ExportToDesktopAsync(FileSystemInfo item) {
+        if (item == null || !inFlight.Add(item.FullName)) return;
+        pending++;
+        Invalidate();
+        string error = null;
+        var previous = queue;
+        string targetDir = desktopDirectory;
+        queue = Task.Run(async delegate {
+            await previous;
+            try {
+                Export.CopyUniqueAtomic(item, targetDir);
+                bank.Remove(item);
+            } catch (Exception ex) {
+                error = ex.Message;
+            }
+        });
+        await queue;
+        inFlight.Remove(item.FullName);
+        if (IsDisposed) return;
+        pending--;
+        RefreshFiles(true);
+        if (error != null) ShowError(error);
     }
 
     void Paste() {
@@ -166,12 +245,33 @@ sealed partial class Shelf : Form
         Invalidate();
     }
     protected override void OnDragOver(DragEventArgs e) { e.Effect = dropping ? e.AllowedEffect & DragDropEffects.Copy : DragDropEffects.None; }
-    protected override void OnDragLeave(EventArgs e) { dropping = false; leaveAt = DateTime.Now.AddMilliseconds(260); Invalidate(); }
+    protected override void OnDragLeave(EventArgs e) {
+        dropping = false;
+        leaveAtTicks = DeadlineTicks(260);
+        if (expanded) timer.Start();
+        Invalidate();
+    }
     protected override void OnDragDrop(DragEventArgs e) {
         bool accepted = dropping && (e.AllowedEffect & DragDropEffects.Copy) != 0;
         e.Effect = accepted ? DragDropEffects.Copy : DragDropEffects.None;
         dropping = false; Invalidate();
         if (accepted) Import(e.Data.GetData(DataFormats.FileDrop) as string[]);
+    }
+
+    protected override void OnGiveFeedback(GiveFeedbackEventArgs gfbevent) {
+        if (mode == Mode.Export) lastDragEffect = gfbevent.Effect;
+        base.OnGiveFeedback(gfbevent);
+    }
+
+    protected override void OnQueryContinueDrag(QueryContinueDragEventArgs qcdevent) {
+        if (mode == Mode.Export && qcdevent != null && qcdevent.Action == DragAction.Drop && !qcdevent.EscapePressed) {
+            if ((lastDragEffect & DragDropEffects.Copy) != 0 && Export.IsDesktopBackground(Cursor.Position)) {
+                desktopDrop = true;
+                qcdevent.Action = DragAction.Cancel;
+                return;
+            }
+        }
+        base.OnQueryContinueDrag(qcdevent);
     }
 
     void Copy(FileSystemInfo f) {
@@ -185,11 +285,12 @@ sealed partial class Shelf : Form
     }
 
     void Remove(FileSystemInfo f) {
+        if (f == null || inFlight.Contains(f.FullName)) return;
         modal = true;
         try {
             if (MessageBox.Show(this, "Delete the bank copy of " + f.Name + "?\nThe original is untouched.", "File Bank",
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes) {
-                bank.Remove(f); RefreshFiles();
+                bank.Remove(f); RefreshFiles(true);
             }
         } catch (Exception e) {
             MessageBox.Show(this, e.Message, "File Bank", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -203,10 +304,29 @@ sealed partial class Shelf : Form
             var f = files[i];
             menu.Items.Add("Copy item", null, (s, e) => Copy(f));
             menu.Items.Add("Show in Explorer", null, (s, e) => Reveal(f));
-            menu.Items.Add("Remove from bank", null, (s, e) => Remove(f));
+            var removeItem = menu.Items.Add("Remove from bank", null, (s, e) => Remove(f));
+            if (inFlight.Contains(f.FullName)) removeItem.Enabled = false;
             menu.Items.Add(new ToolStripSeparator());
         }
         menu.Items.Add("Paste items", null, (s, e) => Paste());
+        var archived = bank.LoadArchived();
+        if (archived.Length > 0) {
+            var restoreMenu = new ToolStripMenuItem("Restore removed");
+            int limit = Math.Min(10, archived.Length);
+            for (int k = 0; k < limit; k++) {
+                var entry = archived[k];
+                restoreMenu.DropDownItems.Add(entry.Name, null, (s, e) => {
+                    try { bank.Restore(entry); RefreshFiles(false); }
+                    catch (Exception ex) { ShowError(ex.Message); }
+                });
+            }
+            restoreMenu.DropDownItems.Add(new ToolStripSeparator());
+            restoreMenu.DropDownItems.Add("Clear archive", null, async (s, e) => {
+                try { await Task.Run(() => bank.ClearArchive()); }
+                catch (Exception ex) { if (!IsDisposed) ShowError(ex.Message); }
+            });
+            menu.Items.Add(restoreMenu);
+        }
         menu.Items.Add("Exit File Bank", null, (s, e) => Close());
         menu.Show(this, p);
     }
@@ -239,15 +359,48 @@ sealed partial class Shelf : Form
         if (Math.Abs(start.X - pt.X) + Math.Abs(start.Y - pt.Y) > 6 && e.Button == MouseButtons.Left) {
             if (mode == Mode.Handle) { mode = Mode.Moving; Expand(false); MoveTo(pt); return; }
             if (mode == Mode.File) {
+                var draggedItem = pressed;
+                if (draggedItem != null) draggedItem.Refresh();
+                if (draggedItem == null || !draggedItem.Exists || inFlight.Contains(draggedItem.FullName)) {
+                    mode = Mode.Idle;
+                    return;
+                }
+
                 mode = Mode.Export;
-                try { DoDragDrop(new DataObject(DataFormats.FileDrop, new[] { pressed.FullName }), DragDropEffects.Copy); }
-                finally { mode = Mode.Idle; }
+                desktopDrop = false;
+                lastDragEffect = DragDropEffects.None;
+                DragDropEffects result = DragDropEffects.None;
+                try {
+                    result = DoDragDrop(new DataObject(DataFormats.FileDrop, new[] { draggedItem.FullName }), DragDropEffects.Copy);
+                } finally {
+                    mode = Mode.Idle;
+                    pressed = null;
+                    if (!IsDisposed) {
+                        leaveAtTicks = DeadlineTicks(400);
+                        if (expanded) timer.Start();
+                    }
+                }
+
+                if (IsDisposed) return;
+
+                if (desktopDrop) {
+                    ExportToDesktopAsync(draggedItem);
+                } else if ((result & DragDropEffects.Copy) != 0) {
+                    // Accepted non-Desktop drop: logically archive in place via marker so the path stays stable for async reads.
+                    try {
+                        bank.Archive(draggedItem);
+                        RefreshFiles(true);
+                    } catch (Exception ex) {
+                        ShowError(ex.Message);
+                    }
+                }
                 return;
             }
         }
         int i = Hit(e.Location);
         if (i != hover) { hover = i; Invalidate(); }
-        Cursor = RailHit(e.Location) ? Cursors.SizeAll : (i >= 0 ? Cursors.Hand : Cursors.Default);
+        Cursor nextCursor = RailHit(e.Location) ? Cursors.SizeAll : (i >= 0 ? Cursors.Hand : Cursors.Default);
+        if (Cursor != nextCursor) Cursor = nextCursor;
     }
 
     protected override void OnMouseUp(MouseEventArgs e) {
