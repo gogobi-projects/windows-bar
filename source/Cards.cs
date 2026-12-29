@@ -22,9 +22,6 @@ sealed partial class Shelf
     const float FileArtWidth = 45f;
     const float FileArtHeight = 54f;
 
-    const int PillBitmapWidth = 110;
-    const int PillBitmapHeight = 30;
-
     enum DocGlyphKind
     {
         Lines,
@@ -74,23 +71,69 @@ sealed partial class Shelf
     SolidBrush pillTextNormalBrush;
     SolidBrush pillTextHoverBrush;
     SolidBrush pillTextSelectedBrush;
-    Bitmap pillBgNormal;
-    Bitmap pillBgHover;
-    Bitmap pillBgSelected;
+    SolidBrush pillBgNormalBrush;
+    SolidBrush pillBgHoverBrush;
+    SolidBrush pillBgSelectedBrush;
 
     int CardCount
     {
         get { return files == null ? 0 : Math.Min(3, files.Length); }
     }
 
+    Rectangle FixedExpandedBodyRect()
+    {
+        int count = CardCount;
+        if (count <= 0) return Rectangle.Empty;
+
+        double s = Math.Round(EdgeToPerimeter(edge, fraction));
+        RectangleF railBounds;
+        int cornerIndex;
+        ComputeCollapsedRailInfo(s, RailThickness, out railBounds, out cornerIndex);
+        RectangleF expanded = ComputeExpandedRect(railBounds, count);
+        if (expanded.IsEmpty) return Rectangle.Empty;
+
+        int expX = (int)Math.Round(expanded.X);
+        int expY = (int)Math.Round(expanded.Y);
+        int expW = (int)Math.Round(expanded.Width);
+        int expH = (int)Math.Round(expanded.Height);
+        int insetPx = Math.Min((int)Math.Round(RailThickness), Vertical ? expW : expH);
+
+        int originX = lastRailRect.IsEmpty ? expX : lastRailRect.X;
+        int originY = lastRailRect.IsEmpty ? expY : lastRailRect.Y;
+
+        int bodyX = expX - originX;
+        int bodyY = expY - originY;
+        int bodyW = expW;
+        int bodyH = expH;
+
+        if (edge == Edge.Right)
+            bodyW = Math.Max(0, expW - insetPx);
+        else if (edge == Edge.Left)
+        {
+            bodyX += insetPx;
+            bodyW = Math.Max(0, expW - insetPx);
+        }
+        else if (edge == Edge.Top)
+        {
+            bodyY += insetPx;
+            bodyH = Math.Max(0, expH - insetPx);
+        }
+        else
+            bodyH = Math.Max(0, expH - insetPx);
+
+        return new Rectangle(bodyX, bodyY, bodyW, bodyH);
+    }
+
     Rectangle CardRect(int slot)
     {
         int count = CardCount;
         if (slot < 0 || slot >= count) return Rectangle.Empty;
+        Rectangle anchorBody = FixedExpandedBodyRect();
+        if (anchorBody.IsEmpty) anchorBody = body;
         int fullW = Vertical ? 140 : 16 + 124 * count;
         int fullH = Vertical ? 16 + 134 * count : 150;
-        int ox = body.Left + (body.Width - fullW) / 2;
-        int oy = body.Top + (body.Height - fullH) / 2;
+        int ox = anchorBody.Left + (anchorBody.Width - fullW) / 2;
+        int oy = anchorBody.Top + (anchorBody.Height - fullH) / 2;
         int x = ox + 8 + (Vertical ? 0 : slot * 124);
         int y = oy + 8 + (Vertical ? slot * 134 : 0);
         return new Rectangle(x, y, 124, 134);
@@ -136,18 +179,18 @@ sealed partial class Shelf
         if (pillTextNormalBrush != null) { pillTextNormalBrush.Dispose(); pillTextNormalBrush = null; }
         if (pillTextHoverBrush != null) { pillTextHoverBrush.Dispose(); pillTextHoverBrush = null; }
         if (pillTextSelectedBrush != null) { pillTextSelectedBrush.Dispose(); pillTextSelectedBrush = null; }
-        if (pillBgNormal != null) { pillBgNormal.Dispose(); pillBgNormal = null; }
-        if (pillBgHover != null) { pillBgHover.Dispose(); pillBgHover = null; }
-        if (pillBgSelected != null) { pillBgSelected.Dispose(); pillBgSelected = null; }
+        if (pillBgNormalBrush != null) { pillBgNormalBrush.Dispose(); pillBgNormalBrush = null; }
+        if (pillBgHoverBrush != null) { pillBgHoverBrush.Dispose(); pillBgHoverBrush = null; }
+        if (pillBgSelectedBrush != null) { pillBgSelectedBrush.Dispose(); pillBgSelectedBrush = null; }
     }
 
     void EnsurePaintResources()
     {
         if (cardNameFont == null)
-            cardNameFont = new Font("Segoe UI", 8.5f, FontStyle.Regular);
+            cardNameFont = new Font("Segoe UI Semibold", 12f, FontStyle.Regular, GraphicsUnit.Pixel);
         if (cardNameFormat == null)
         {
-            cardNameFormat = new StringFormat
+            cardNameFormat = new StringFormat(StringFormat.GenericTypographic)
             {
                 Alignment = StringAlignment.Center,
                 LineAlignment = StringAlignment.Center,
@@ -159,19 +202,22 @@ sealed partial class Shelf
         if (hoverFramePen == null) hoverFramePen = new Pen(Color.FromArgb(48, 48, 48), 1f);
         if (selectedFrameBrush == null) selectedFrameBrush = new SolidBrush(Color.FromArgb(26, 26, 26));
         if (selectedFramePen == null) selectedFramePen = new Pen(Color.FromArgb(118, 118, 118), 1f);
-        if (pillTextNormalBrush == null) pillTextNormalBrush = new SolidBrush(Color.FromArgb(232, 232, 232));
+        if (pillTextNormalBrush == null) pillTextNormalBrush = new SolidBrush(Color.FromArgb(236, 236, 236));
         if (pillTextHoverBrush == null) pillTextHoverBrush = new SolidBrush(Color.FromArgb(246, 246, 246));
         if (pillTextSelectedBrush == null) pillTextSelectedBrush = new SolidBrush(Color.White);
-        if (pillBgNormal == null) pillBgNormal = RenderPillBitmap(false, false);
-        if (pillBgHover == null) pillBgHover = RenderPillBitmap(true, false);
-        if (pillBgSelected == null) pillBgSelected = RenderPillBitmap(false, true);
+        if (pillBgNormalBrush == null) pillBgNormalBrush = new SolidBrush(Color.FromArgb(28, 28, 30));
+        if (pillBgHoverBrush == null) pillBgHoverBrush = new SolidBrush(Color.FromArgb(36, 36, 39));
+        if (pillBgSelectedBrush == null) pillBgSelectedBrush = new SolidBrush(Color.FromArgb(46, 46, 50));
     }
 
-    protected override void OnPaint(PaintEventArgs e)
+    void DrawShelf(Graphics g)
     {
-        var g = e.Graphics;
+        if (g == null) return;
+
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.Clear(Color.Black);
+        RectangleF clipBounds = g.VisibleClipBounds;
+        if (!clipBounds.IsEmpty)
+            g.FillRectangle(Brushes.Black, clipBounds);
         PaintRail(g);
 
         int count = CardCount;
@@ -181,22 +227,12 @@ sealed partial class Shelf
         if (t <= 0) return;
         if (t > 1) t = 1;
         double ease = t * t * (3.0 - 2.0 * t);
-        float scale = 0.85f + 0.15f * (float)ease;
 
         EnsurePaintResources();
 
         GraphicsState state = g.Save();
-        g.SetClip(body);
+        g.IntersectClip(body);
         g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-
-        if (scale < 0.999f)
-        {
-            float cx = body.Left + body.Width * 0.5f;
-            float cy = body.Top + body.Height * 0.5f;
-            g.TranslateTransform(cx, cy);
-            g.ScaleTransform(scale, scale);
-            g.TranslateTransform(-cx, -cy);
-        }
 
         for (int slot = 0; slot < count; slot++)
         {
@@ -205,8 +241,6 @@ sealed partial class Shelf
             Rectangle rect = CardRect(slot);
             DrawCard(g, rect, files[index], index == hover, index == selected);
         }
-
-        g.Restore(state);
 
         if (ease < 0.999)
         {
@@ -218,6 +252,8 @@ sealed partial class Shelf
                     g.FillRectangle(shade, body);
             }
         }
+
+        g.Restore(state);
     }
 
     void DrawCard(Graphics g, Rectangle rect, FileSystemInfo item, bool isHover, bool isSelected)
@@ -234,81 +270,60 @@ sealed partial class Shelf
 
         if (item != null)
         {
-            int lift = isHover && !isSelected ? -1 : 0;
             Bitmap icon = GetCachedIcon(item);
             if (icon != null)
             {
+                if (Math.Abs(icon.HorizontalResolution - g.DpiX) > 0.1f ||
+                    Math.Abs(icon.VerticalResolution - g.DpiY) > 0.1f)
+                {
+                    icon.SetResolution(g.DpiX, g.DpiY);
+                }
                 int ix = rect.X + (rect.Width - icon.Width) / 2;
-                int iy = (item is DirectoryInfo ? rect.Y + 22 : rect.Y + 20) + lift;
-                g.DrawImage(icon, ix, iy, icon.Width, icon.Height);
+                int iy = item is DirectoryInfo ? rect.Y + 26 : rect.Y + 23;
+                g.DrawImageUnscaled(icon, ix, iy);
             }
         }
 
         DrawFilenamePill(
             g,
-            new RectangleF(rect.X + 8f, rect.Y + 94f, rect.Width - 16f, 28f),
+            rect,
             item != null ? item.Name : string.Empty,
             isHover,
             isSelected);
     }
 
-    void DrawFilenamePill(Graphics g, RectangleF pillRect, string text, bool isHover, bool isSelected)
+    void DrawFilenamePill(Graphics g, Rectangle cardRect, string text, bool isHover, bool isSelected)
     {
-        Bitmap bg = isSelected ? pillBgSelected : isHover ? pillBgHover : pillBgNormal;
-        if (bg != null)
-            g.DrawImage(bg, (int)pillRect.X - 1, (int)pillRect.Y - 1, bg.Width, bg.Height);
+        string label = text ?? string.Empty;
+        const float horizPad = 8f;
+        const float pillH = 22f;
+        const float pillRadius = 7f;
+        float maxPillW = cardRect.Width - 14f;
+        float minPillW = 28f;
 
-        RectangleF textRect = new RectangleF(pillRect.X + 6f, pillRect.Y + 0.5f, pillRect.Width - 12f, pillRect.Height - 1f);
-        Brush textBrush = isSelected ? pillTextSelectedBrush : isHover ? pillTextHoverBrush : pillTextNormalBrush;
-        g.DrawString(text ?? string.Empty, cardNameFont, textBrush, textRect, cardNameFormat);
-    }
+        float measuredW = label.Length > 0
+            ? g.MeasureString(label, cardNameFont, 10000, cardNameFormat).Width
+            : 0f;
+        float pillW = Math.Min(maxPillW, Math.Max(minPillW, (float)Math.Ceiling(measuredW) + horizPad * 2f));
+        float pillX = (float)Math.Floor(cardRect.X + (cardRect.Width - pillW) * 0.5f);
+        float pillY = cardRect.Y + 88f;
 
-    static Bitmap RenderPillBitmap(bool isHover, bool isSelected)
-    {
-        Color fillTop = isSelected ? Color.FromArgb(62, 62, 62) : isHover ? Color.FromArgb(50, 50, 50) : Color.FromArgb(38, 38, 38);
-        Color fillBot = isSelected ? Color.FromArgb(34, 34, 34) : isHover ? Color.FromArgb(26, 26, 26) : Color.FromArgb(19, 19, 19);
-        Color borderTop = isSelected ? Color.FromArgb(192, 192, 192) : isHover ? Color.FromArgb(134, 134, 134) : Color.FromArgb(104, 104, 104);
-        Color borderBot = isSelected ? Color.FromArgb(86, 86, 86) : isHover ? Color.FromArgb(54, 54, 54) : Color.FromArgb(36, 36, 36);
-        int highlightAlpha = isSelected ? 82 : isHover ? 58 : 42;
+        RectangleF pillRect = new RectangleF(pillX, pillY, pillW, pillH);
+        Brush bgBrush = isSelected ? pillBgSelectedBrush : isHover ? pillBgHoverBrush : pillBgNormalBrush;
+        using (var pillPath = MakeRoundedRect(pillRect, pillRadius))
+            g.FillPath(bgBrush, pillPath);
 
-        var bmp = new Bitmap(PillBitmapWidth, PillBitmapHeight, PixelFormat.Format32bppArgb);
-        using (var g = Graphics.FromImage(bmp))
+        if (label.Length > 0)
         {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            g.Clear(Color.Transparent);
-
-            RectangleF pillRect = new RectangleF(1f, 1f, 108f, 28f);
-            using (var pillPath = MakeRoundedRect(pillRect, 9f))
-            {
-                using (var pillBrush = new LinearGradientBrush(pillRect, fillTop, fillBot, LinearGradientMode.Vertical))
-                {
-                    pillBrush.WrapMode = WrapMode.TileFlipXY;
-                    g.FillPath(pillBrush, pillPath);
-                }
-
-                RectangleF bevelRect = new RectangleF(pillRect.X + 1f, pillRect.Y + 1f, pillRect.Width - 2f, pillRect.Height - 2f);
-                using (var bevelPath = MakeRoundedRect(bevelRect, 8f))
-                using (var bevelBrush = new LinearGradientBrush(
-                    bevelRect,
-                    Color.FromArgb(highlightAlpha, 255, 255, 255),
-                    Color.FromArgb(0, 255, 255, 255),
-                    LinearGradientMode.Vertical))
-                using (var bevelPen = new Pen(bevelBrush, 1f))
-                {
-                    bevelBrush.WrapMode = WrapMode.TileFlipXY;
-                    g.DrawPath(bevelPen, bevelPath);
-                }
-
-                using (var borderBrush = new LinearGradientBrush(pillRect, borderTop, borderBot, LinearGradientMode.Vertical))
-                using (var borderPen = new Pen(borderBrush, 1f))
-                {
-                    borderBrush.WrapMode = WrapMode.TileFlipXY;
-                    g.DrawPath(borderPen, pillPath);
-                }
-            }
+            float textPad = Math.Min(horizPad - 2f, 6f);
+            RectangleF textRect = new RectangleF(
+                pillRect.X + textPad,
+                pillRect.Y,
+                Math.Max(1f, pillRect.Width - textPad * 2f),
+                pillRect.Height);
+            Brush textBrush = isSelected ? pillTextSelectedBrush : isHover ? pillTextHoverBrush : pillTextNormalBrush;
+            g.DrawString(label, cardNameFont, textBrush, textRect, cardNameFormat);
         }
-        return bmp;
     }
 
     Bitmap GetCachedIcon(FileSystemInfo item)

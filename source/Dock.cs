@@ -629,9 +629,9 @@ sealed partial class Shelf
                 return;
             }
             isStraight = TryGetStraightCollapsedEdge(s, thickness, out straightEdge, out straightU);
-            if (isStraight && railPath != null && gripPath != null && Region != null &&
+            if (isStraight && railPath != null && gripPath != null && !lastRailRect.IsEmpty &&
                 lastStraightEdge == straightEdge && lastArrangeArea == area &&
-                thickness == lastThickness && Bounds == lastRailRect) {
+                thickness == lastThickness && (IsHandleCreated || Bounds == lastRailRect)) {
                 int du = (int)Math.Round(straightU - lastStraightU);
                 int dx = 0, dy = 0;
                 switch (straightEdge) {
@@ -641,17 +641,19 @@ sealed partial class Shelf
                     default: dy = -du; break;
                 }
                 Rectangle nextBounds = new Rectangle(lastRailRect.X + dx, lastRailRect.Y + dy, lastRailRect.Width, lastRailRect.Height);
-                if (dx != 0 || dy != 0)
-                    Location = nextBounds.Location;
                 bool visualChanged = clampedOpen != lastArrangeOpen || cards != lastArrangeCards;
                 lastArrangeS = s;
                 lastArrangeCards = cards;
                 lastArrangeEdge = edge;
                 lastArrangeOpen = clampedOpen;
-                lastRailRect = Bounds;
+                lastRailRect = nextBounds;
                 lastStraightU = straightU;
-                if (visualChanged)
-                    Invalidate();
+                if (!IsHandleCreated) {
+                    if (dx != 0 || dy != 0)
+                        Bounds = nextBounds;
+                } else if (dx != 0 || dy != 0 || visualChanged) {
+                    PresentFrame();
+                }
                 return;
             }
             screenRail = BuildRailScreenPath(s, RailLength, thickness);
@@ -690,7 +692,8 @@ sealed partial class Shelf
                 cornerIndex == lastCornerIndex && Math.Abs(armT - lastArmT) < 0.015f &&
                 !needGrip && gripPath == null && clampedOpen > 0.18f && clampedOpen < 1f) {
                 lastArrangeOpen = clampedOpen;
-                Invalidate();
+                if (IsHandleCreated)
+                    PresentFrame();
                 return;
             }
 
@@ -702,15 +705,12 @@ sealed partial class Shelf
                 screenGrip = BuildGripScreenPath(s, GripHalfLength, RailThickness * 0.5f);
         }
 
-        if (Bounds != totalBounds)
-            Bounds = totalBounds;
-        if (Bounds.Width > totalBounds.Width || Bounds.Height > totalBounds.Height) {
-            int fx = Math.Max(area.Left, Math.Min(area.Right - Bounds.Width, totalBounds.X));
-            int fy = Math.Max(area.Top, Math.Min(area.Bottom - Bounds.Height, totalBounds.Y));
-            Bounds = new Rectangle(fx, fy, Bounds.Width, Bounds.Height);
+        if (!IsHandleCreated) {
+            if (Bounds != totalBounds)
+                Bounds = totalBounds;
         }
 
-        Rectangle actualBounds = Bounds;
+        Rectangle actualBounds = totalBounds;
         if (translateMatrix == null) translateMatrix = new Matrix();
         translateMatrix.Reset();
         translateMatrix.Translate(-actualBounds.X, -actualBounds.Y);
@@ -744,11 +744,6 @@ sealed partial class Shelf
             grip = dragStrip;
         }
 
-        var nextRegion = new Region(screenRail);
-        Region prevRegion = Region;
-        Region = nextRegion;
-        if (prevRegion != null) prevRegion.Dispose();
-
         GraphicsPath prevRail = railPath;
         GraphicsPath prevGrip = gripPath;
         railPath = screenRail;
@@ -761,11 +756,11 @@ sealed partial class Shelf
         lastArrangeCards = cards;
         lastArrangeEdge = edge;
         lastArrangeOpen = clampedOpen;
-        lastRailRect = totalBounds;
+        lastRailRect = actualBounds;
         lastThickness = thickness;
         lastArmT = armT;
         lastCornerIndex = cornerIndex;
-        if (!morphing && isStraight && actualBounds == totalBounds) {
+        if (!morphing && isStraight) {
             lastStraightEdge = straightEdge;
             lastStraightU = straightU;
         } else {
@@ -773,14 +768,12 @@ sealed partial class Shelf
             lastStraightU = double.NaN;
         }
 
-        Invalidate();
+        if (IsHandleCreated)
+            PresentFrame();
     }
 
     void MoveTo(Point pt)
     {
-        animation.Stop();
-        expanded = false;
-        openness = 0;
         if (!area.Contains(pt))
             area = Screen.FromPoint(pt).WorkingArea;
         UpdatePerimeterFromPoint(pt);
@@ -814,10 +807,15 @@ sealed partial class Shelf
         g.DrawPath(gripPen, gripPath);
     }
 
+    internal bool ContainsShelfPoint(Point client)
+    {
+        return railPath != null && railPath.IsVisible(client.X + 0.5f, client.Y + 0.5f);
+    }
+
     bool RailHit(Point p)
     {
         if (!dragStrip.Contains(p)) return false;
         if (CardCount > 0 && openness >= 0.999) return true;
-        return railPath != null && railPath.IsVisible(p.X + 0.5f, p.Y + 0.5f);
+        return ContainsShelfPoint(p);
     }
 }

@@ -17,12 +17,254 @@ sealed partial class Shelf : Form
     const int WM_SETTINGCHANGE = 0x001A;
     const int WM_DISPLAYCHANGE = 0x007E;
     const int SPI_SETWORKAREA = 0x002F;
+    const int WS_EX_TOOLWINDOW = 0x00000080;
+    const int WS_EX_LAYERED = 0x00080000;
+
+    const double ExpandDurationMs = 300.0;
+    const double CloseDurationMs = 230.0;
+    const double DragShrinkDurationMs = 210.0;
+
+    sealed class AnimationClock : IDisposable
+    {
+        const uint CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002;
+        const uint TIMER_ALL_ACCESS = 0x001F0003;
+        const uint INFINITE = 0xFFFFFFFF;
+        const uint WAIT_OBJECT_0 = 0;
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern IntPtr CreateWaitableTimerEx(
+            IntPtr lpTimerAttributes,
+            string lpTimerName,
+            uint dwFlags,
+            uint dwDesiredAccess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetWaitableTimer(
+            IntPtr hTimer,
+            ref long pDueTime,
+            int lPeriod,
+            IntPtr pfnCompletionRoutine,
+            IntPtr lpArgToCompletionRoutine,
+            bool fResume);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool CancelWaitableTimer(IntPtr hTimer);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern IntPtr CreateEvent(
+            IntPtr lpEventAttributes,
+            bool bManualReset,
+            bool bInitialState,
+            string lpName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetEvent(IntPtr hEvent);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern uint WaitForMultipleObjects(
+            uint nCount,
+            IntPtr[] lpHandles,
+            bool bWaitAll,
+            uint dwMilliseconds);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("winmm.dll")]
+        static extern uint timeBeginPeriod(uint uPeriod);
+
+        [DllImport("winmm.dll")]
+        static extern uint timeEndPeriod(uint uPeriod);
+
+        readonly Control owner;
+        readonly Action tickHandler;
+        readonly object sync = new object();
+        readonly long frameTicks = Math.Max(1L, (long)Math.Round(Stopwatch.Frequency / 60.0));
+        readonly bool needsFallbackPeriod;
+
+        IntPtr hTimer;
+        IntPtr hStopEvent;
+        System.Threading.Thread waitThread;
+        bool enabled;
+        bool frameQueued;
+        bool periodActive;
+        bool disposed;
+        long nextFrameTicks;
+
+        public bool Enabled {
+            get {
+                lock (sync) { return enabled; }
+            }
+        }
+
+        public AnimationClock(Control owner, Action tickHandler) {
+            this.owner = owner;
+            this.tickHandler = tickHandler;
+
+            hTimer = CreateWaitableTimerEx(IntPtr.Zero, null, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            if (hTimer == IntPtr.Zero) {
+                hTimer = CreateWaitableTimerEx(IntPtr.Zero, null, 0, TIMER_ALL_ACCESS);
+                needsFallbackPeriod = true;
+            }
+            hStopEvent = CreateEvent(IntPtr.Zero, true, false, null);
+
+            if (hTimer != IntPtr.Zero && hStopEvent != IntPtr.Zero) {
+                waitThread = new System.Threading.Thread(WaitLoop);
+                waitThread.IsBackground = true;
+                waitThread.Priority = System.Threading.ThreadPriority.AboveNormal;
+                waitThread.Name = "ShelfAnimationClock";
+                waitThread.Start();
+            }
+        }
+
+        public void Start() {
+            lock (sync) {
+                if (disposed) return;
+                if (!enabled) {
+                    enabled = true;
+                    if (needsFallbackPeriod) BeginHighResPeriodLocked();
+                    long now = Stopwatch.GetTimestamp();
+                    nextFrameTicks = now + frameTicks;
+                    if (!frameQueued && owner.IsHandleCreated && !owner.IsDisposed) {
+                        ArmLocked(now);
+                    }
+                }
+            }
+        }
+
+        public void Stop() {
+            lock (sync) {
+                enabled = false;
+                if (!disposed && hTimer != IntPtr.Zero) {
+                    CancelWaitableTimer(hTimer);
+                }
+                EndHighResPeriodLocked();
+            }
+        }
+
+        public void EnsureArmedIfNeeded() {
+            lock (sync) {
+                if (disposed || !enabled || frameQueued) return;
+                if (owner.IsHandleCreated && !owner.IsDisposed) {
+                    long now = Stopwatch.GetTimestamp();
+                    if (nextFrameTicks <= now) nextFrameTicks = now + frameTicks;
+                    ArmLocked(now);
+                }
+            }
+        }
+
+        void BeginHighResPeriodLocked() {
+            if (!periodActive) {
+                timeBeginPeriod(1);
+                periodActive = true;
+            }
+        }
+
+        void EndHighResPeriodLocked() {
+            if (periodActive) {
+                periodActive = false;
+                timeEndPeriod(1);
+            }
+        }
+
+        void ArmLocked(long nowTicks) {
+            if (hTimer == IntPtr.Zero) return;
+            long remTicks = nextFrameTicks - nowTicks;
+            long rem100ns = (long)Math.Round(remTicks * 10000000.0 / Stopwatch.Frequency);
+            if (rem100ns < 5000L) rem100ns = 5000L;
+            long dueTime = -rem100ns;
+            SetWaitableTimer(hTimer, ref dueTime, 0, IntPtr.Zero, IntPtr.Zero, false);
+        }
+
+        void WaitLoop() {
+            IntPtr[] handles = new IntPtr[] { hStopEvent, hTimer };
+            while (true) {
+                uint wait = WaitForMultipleObjects(2, handles, false, INFINITE);
+                if (wait == WAIT_OBJECT_0) break;
+                if (wait != WAIT_OBJECT_0 + 1) break;
+
+                bool post;
+                lock (sync) {
+                    post = !disposed && enabled && !frameQueued &&
+                           owner.IsHandleCreated && !owner.IsDisposed && !owner.Disposing;
+                    if (post) frameQueued = true;
+                }
+                if (!post) continue;
+
+                try {
+                    owner.BeginInvoke((Action)OnUiTick);
+                } catch (ObjectDisposedException) {
+                    ClearQueued();
+                } catch (InvalidOperationException) {
+                    ClearQueued();
+                }
+            }
+
+            lock (sync) {
+                if (hTimer != IntPtr.Zero) { CloseHandle(hTimer); hTimer = IntPtr.Zero; }
+                if (hStopEvent != IntPtr.Zero) { CloseHandle(hStopEvent); hStopEvent = IntPtr.Zero; }
+            }
+        }
+
+        void ClearQueued() {
+            lock (sync) {
+                frameQueued = false;
+            }
+        }
+
+        void OnUiTick() {
+            bool run;
+            lock (sync) {
+                frameQueued = false;
+                run = !disposed && enabled && owner.IsHandleCreated && !owner.IsDisposed && !owner.Disposing;
+            }
+            if (!run) return;
+
+            tickHandler();
+
+            lock (sync) {
+                if (disposed || !enabled || frameQueued) return;
+                if (!owner.IsHandleCreated || owner.IsDisposed || owner.Disposing) return;
+                long now = Stopwatch.GetTimestamp();
+                nextFrameTicks += frameTicks;
+                if (nextFrameTicks <= now) {
+                    long behind = now - nextFrameTicks;
+                    long skip = (behind / frameTicks) + 1;
+                    nextFrameTicks += skip * frameTicks;
+                }
+                ArmLocked(now);
+            }
+        }
+
+        public void Dispose() {
+            System.Threading.Thread threadToJoin = null;
+            lock (sync) {
+                if (disposed) return;
+                disposed = true;
+                enabled = false;
+                frameQueued = false;
+                if (hTimer != IntPtr.Zero) CancelWaitableTimer(hTimer);
+                if (hStopEvent != IntPtr.Zero) SetEvent(hStopEvent);
+                EndHighResPeriodLocked();
+                threadToJoin = waitThread;
+            }
+            if (threadToJoin != null && System.Threading.Thread.CurrentThread != threadToJoin) {
+                threadToJoin.Join(250);
+            }
+            if (threadToJoin == null) {
+                lock (sync) {
+                    if (hTimer != IntPtr.Zero) { CloseHandle(hTimer); hTimer = IntPtr.Zero; }
+                    if (hStopEvent != IntPtr.Zero) { CloseHandle(hStopEvent); hStopEvent = IntPtr.Zero; }
+                }
+            }
+        }
+    }
 
     Edge edge = Edge.Right;
     Mode mode;
     Rectangle area = Screen.PrimaryScreen.WorkingArea;
     double fraction = .43;
-    bool expanded, dropping, modal, desktopDrop;
+    bool expanded, dropping, modal, desktopDrop, suppressHoverUntilCollapsed;
     DragDropEffects lastDragEffect;
     Point start;
     Rectangle grip, body;
@@ -33,18 +275,27 @@ sealed partial class Shelf : Form
     readonly string settings;
     readonly string desktopDirectory = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
     readonly Timer timer = new Timer { Interval = 80 };
-    readonly Timer animation = new Timer { Interval = 15 };
+    readonly AnimationClock animation;
     readonly Stopwatch motion = new Stopwatch();
-    double openness, origin;
+    double openness, origin, animDurationMs = ExpandDurationMs;
+    Edge grabEdge;
+    double grabOffset, grabStartCoord;
+    bool hasGrabOffset;
+    Action onAnimationFrame = null;
     readonly ContextMenuStrip menu = new ContextMenuStrip();
     readonly HashSet<string> inFlight = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     long leaveAtTicks;
     Task queue = Task.FromResult(0);
+    bool uiResourcesDisposed;
 
     bool Vertical { get { return edge == Edge.Left || edge == Edge.Right; } }
     protected override bool ShowWithoutActivation { get { return true; } }
     protected override CreateParams CreateParams {
-        get { var cp = base.CreateParams; cp.ExStyle |= 0x80; return cp; }
+        get {
+            var cp = base.CreateParams;
+            cp.ExStyle |= WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+            return cp;
+        }
     }
 
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
@@ -70,9 +321,11 @@ sealed partial class Shelf : Form
         StartPosition = FormStartPosition.Manual;
         Text = "File Bank";
         ShowInTaskbar = false;
-        TopMost = DoubleBuffered = AllowDrop = true;
+        TopMost = AllowDrop = true;
+        DoubleBuffered = false;
         BackColor = Color.Black;
-        SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.Opaque, true);
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.Opaque, true);
+        SetStyle(ControlStyles.OptimizedDoubleBuffer, false);
         if (File.Exists(settings)) {
             var a = File.ReadAllLines(settings);
             int side, pos;
@@ -84,27 +337,18 @@ sealed partial class Shelf : Form
                 if (screen != null) area = screen.WorkingArea;
             }
         }
+        animation = new AnimationClock(this, OnAnimationTick);
         Arrange();
-        animation.Tick += delegate {
-            double elapsed = Math.Min(1, motion.Elapsed.TotalMilliseconds / (expanded ? 310 : 230));
-            double eased = expanded ? 1 - Math.Pow(1 - elapsed, 3) : elapsed * elapsed * (3 - 2 * elapsed);
-            openness = origin + ((expanded ? 1 : 0) - origin) * eased;
-            if (elapsed >= 1) {
-                animation.Stop();
-                motion.Stop();
-                openness = expanded ? 1 : 0;
-            }
-            Arrange();
-            Update();
-        };
         timer.Tick += delegate {
             if (!expanded && !dropping) {
                 timer.Stop();
                 return;
             }
             if (mode != Mode.Idle || menu.Visible || modal || dropping) return;
-            Point pt = PointToClient(Cursor.Position);
-            if (Bounds.Contains(Cursor.Position) && (Region == null || Region.IsVisible(pt))) {
+            Rectangle liveBounds = LiveBounds();
+            Point cursor = Cursor.Position;
+            Point pt = new Point(cursor.X - liveBounds.X, cursor.Y - liveBounds.Y);
+            if (liveBounds.Contains(cursor) && ContainsShelfPoint(pt)) {
                 leaveAtTicks = DeadlineTicks(400);
                 return;
             }
@@ -123,19 +367,38 @@ sealed partial class Shelf : Form
                 ShowError("Finishing copies first.");
             }
         };
-        FormClosed += delegate {
-            animation.Dispose();
-            timer.Dispose();
-            menu.Dispose();
-        };
+        FormClosed += delegate { DisposeUiResources(); };
+        Disposed += delegate { DisposeUiResources(); };
+    }
+
+    void DisposeUiResources() {
+        if (uiResourcesDisposed) return;
+        uiResourcesDisposed = true;
+        if (animation != null) animation.Dispose();
+        timer.Dispose();
+        menu.Dispose();
+    }
+
+    Rectangle LiveBounds() {
+        return lastRailRect.IsEmpty ? Bounds : lastRailRect;
+    }
+
+    Point ClientToScreenPoint(Point client) {
+        Rectangle liveBounds = LiveBounds();
+        return new Point(liveBounds.X + client.X, liveBounds.Y + client.Y);
     }
 
     static long DeadlineTicks(int milliseconds) {
         return Stopwatch.GetTimestamp() + (Stopwatch.Frequency * milliseconds) / 1000;
     }
 
+    protected override void OnShown(EventArgs e) {
+        base.OnShown(e);
+        PresentFrame();
+        animation.EnsureArmedIfNeeded();
+    }
+
     protected override void OnPaintBackground(PaintEventArgs e) {
-        // OnPaint fills the full region with Color.Black; skipping redundant background erase keeps frames smooth.
     }
 
     protected override void WndProc(ref Message m) {
@@ -146,11 +409,73 @@ sealed partial class Shelf : Form
     }
 
     void RefreshWorkingArea() {
-        Rectangle nextArea = Screen.FromRectangle(Bounds).WorkingArea;
+        Rectangle nextArea = Screen.FromRectangle(LiveBounds()).WorkingArea;
         if (nextArea != area) {
             area = nextArea;
             Arrange();
         }
+    }
+
+    static double EaseExpand(double t) {
+        if (t <= 0.0) return 0.0;
+        if (t >= 1.0) return 1.0;
+        // Cubic Bezier (0.28, 0.0, 0.20, 1.0): gentle initial acceleration, smooth settle.
+        const double x1 = 0.28;
+        const double x2 = 0.20;
+        const double ax = 1.0 - 3.0 * x2 + 3.0 * x1;
+        const double bx = 3.0 * x2 - 6.0 * x1;
+        const double cx = 3.0 * x1;
+        double u = t;
+        for (int i = 0; i < 5; i++) {
+            double x = ((ax * u + bx) * u + cx) * u - t;
+            double dx = (3.0 * ax * u + 2.0 * bx) * u + cx;
+            if (Math.Abs(x) < 1e-7 || dx < 1e-6) break;
+            u -= x / dx;
+            if (u < 0.0) u = 0.0;
+            else if (u > 1.0) u = 1.0;
+        }
+        return u * u * (3.0 - 2.0 * u);
+    }
+
+    static double EaseClose(double t) {
+        if (t <= 0.0) return 0.0;
+        if (t >= 1.0) return 1.0;
+        return t * t * (3.0 - 2.0 * t);
+    }
+
+    void StartTransition(bool show, double fullDurationMs) {
+        if (show) suppressHoverUntilCollapsed = false;
+        expanded = show;
+        hover = -1;
+        origin = openness;
+        double target = show ? 1.0 : 0.0;
+        double distance = Math.Abs(target - origin);
+        if (distance < 1e-6) {
+            openness = target;
+            if (!show) suppressHoverUntilCollapsed = false;
+            animation.Stop();
+            motion.Stop();
+            Arrange();
+            return;
+        }
+        animDurationMs = Math.Max(16.0, fullDurationMs * distance);
+        motion.Restart();
+        animation.Start();
+    }
+
+    void OnAnimationTick() {
+        double target = expanded ? 1.0 : 0.0;
+        double elapsed = Math.Min(1.0, motion.Elapsed.TotalMilliseconds / animDurationMs);
+        double eased = expanded ? EaseExpand(elapsed) : EaseClose(elapsed);
+        openness = origin + (target - origin) * eased;
+        if (elapsed >= 1.0) {
+            animation.Stop();
+            motion.Stop();
+            openness = target;
+            if (!expanded) suppressHoverUntilCollapsed = false;
+        }
+        Arrange();
+        if (onAnimationFrame != null) onAnimationFrame();
     }
 
     void Expand(bool show) {
@@ -158,10 +483,7 @@ sealed partial class Shelf : Form
         if (show) timer.Start();
         else timer.Stop();
         if (expanded == show) return;
-        expanded = show; hover = -1;
-        origin = openness;
-        motion.Restart();
-        animation.Start();
+        StartTransition(show, show ? ExpandDurationMs : CloseDurationMs);
     }
 
     void ShowError(string message) {
@@ -185,38 +507,58 @@ sealed partial class Shelf : Form
             first = 0;
         }
         selected = hover = -1;
-        Invalidate();
+        PresentFrame();
+    }
+
+    void RunOnUi(Action action) {
+        if (IsDisposed || Disposing) return;
+        if (!InvokeRequired) {
+            action();
+            return;
+        }
+        if (IsHandleCreated) {
+            try { BeginInvoke(action); }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
     }
 
     async void Import(string[] paths) {
         if (paths == null || paths.Length == 0) return;
-        Expand(true); pending += paths.Length; Invalidate();
+        Expand(true); pending += paths.Length; PresentFrame();
         int errors = 0;
         string error = null;
         var previous = queue;
         queue = Task.Run(async delegate {
-            await previous;
+            await previous.ConfigureAwait(false);
             foreach (var path in paths) {
                 try { bank.Add(path); }
                 catch (Exception ex) { errors++; error = ex.Message; }
-                if (!IsDisposed) BeginInvoke((Action)delegate { pending--; Invalidate(); });
+                RunOnUi(delegate {
+                    if (!IsDisposed) {
+                        pending--;
+                        PresentFrame();
+                    }
+                });
             }
         });
-        await queue;
-        if (IsDisposed) return;
-        RefreshFiles(false);
-        if (errors > 0) ShowError(errors + " item(s) skipped.\n" + error);
+        await queue.ConfigureAwait(false);
+        RunOnUi(delegate {
+            if (IsDisposed) return;
+            RefreshFiles(false);
+            if (errors > 0) ShowError(errors + " item(s) skipped.\n" + error);
+        });
     }
 
     async void ExportToDesktopAsync(FileSystemInfo item) {
         if (item == null || !inFlight.Add(item.FullName)) return;
         pending++;
-        Invalidate();
+        PresentFrame();
         string error = null;
         var previous = queue;
         string targetDir = desktopDirectory;
         queue = Task.Run(async delegate {
-            await previous;
+            await previous.ConfigureAwait(false);
             try {
                 Export.CopyUniqueAtomic(item, targetDir);
                 bank.Remove(item);
@@ -224,12 +566,14 @@ sealed partial class Shelf : Form
                 error = ex.Message;
             }
         });
-        await queue;
-        inFlight.Remove(item.FullName);
-        if (IsDisposed) return;
-        pending--;
-        RefreshFiles(true);
-        if (error != null) ShowError(error);
+        await queue.ConfigureAwait(false);
+        RunOnUi(delegate {
+            inFlight.Remove(item.FullName);
+            if (IsDisposed) return;
+            pending--;
+            RefreshFiles(true);
+            if (error != null) ShowError(error);
+        });
     }
 
     void Paste() {
@@ -242,19 +586,19 @@ sealed partial class Shelf : Form
         e.Effect = e.AllowedEffect & DragDropEffects.Copy;
         dropping = e.Effect != DragDropEffects.None;
         if (dropping) Expand(true);
-        Invalidate();
+        PresentFrame();
     }
     protected override void OnDragOver(DragEventArgs e) { e.Effect = dropping ? e.AllowedEffect & DragDropEffects.Copy : DragDropEffects.None; }
     protected override void OnDragLeave(EventArgs e) {
         dropping = false;
         leaveAtTicks = DeadlineTicks(260);
         if (expanded) timer.Start();
-        Invalidate();
+        PresentFrame();
     }
     protected override void OnDragDrop(DragEventArgs e) {
         bool accepted = dropping && (e.AllowedEffect & DragDropEffects.Copy) != 0;
         e.Effect = accepted ? DragDropEffects.Copy : DragDropEffects.None;
-        dropping = false; Invalidate();
+        dropping = false; PresentFrame();
         if (accepted) Import(e.Data.GetData(DataFormats.FileDrop) as string[]);
     }
 
@@ -331,12 +675,73 @@ sealed partial class Shelf : Form
         menu.Show(this, p);
     }
 
+    void BeginHandleGrab(Point screenStart) {
+        mode = Mode.Handle;
+        grabEdge = edge;
+        grabStartCoord = Vertical ? screenStart.Y : screenStart.X;
+        double anchorCoord = Vertical
+            ? area.Top + fraction * AreaHeight
+            : area.Left + fraction * AreaWidth;
+        grabOffset = anchorCoord - grabStartCoord;
+        hasGrabOffset = true;
+    }
+
+    Point ApplyGrabOffset(Point pt) {
+        if (!hasGrabOffset || Screen.FromPoint(pt).WorkingArea != area)
+            return pt;
+
+        const double cornerZone = 48.0;
+        if (grabEdge == Edge.Left || grabEdge == Edge.Right) {
+            double effective = grabOffset;
+            if (grabOffset > 0.0) {
+                double startDist = Math.Min(cornerZone, Math.Max(1.0, grabStartCoord - area.Top));
+                double dist = Math.Max(0.0, pt.Y - area.Top);
+                if (dist < startDist) effective *= dist / startDist;
+            } else if (grabOffset < 0.0) {
+                double startDist = Math.Min(cornerZone, Math.Max(1.0, area.Bottom - grabStartCoord));
+                double dist = Math.Max(0.0, area.Bottom - pt.Y);
+                if (dist < startDist) effective *= dist / startDist;
+            }
+            int y = (int)Math.Round(Math.Max(area.Top, Math.Min(area.Bottom, pt.Y + effective)));
+            return new Point(pt.X, y);
+        } else {
+            double effective = grabOffset;
+            if (grabOffset > 0.0) {
+                double startDist = Math.Min(cornerZone, Math.Max(1.0, grabStartCoord - area.Left));
+                double dist = Math.Max(0.0, pt.X - area.Left);
+                if (dist < startDist) effective *= dist / startDist;
+            } else if (grabOffset < 0.0) {
+                double startDist = Math.Min(cornerZone, Math.Max(1.0, area.Right - grabStartCoord));
+                double dist = Math.Max(0.0, area.Right - pt.X);
+                if (dist < startDist) effective *= dist / startDist;
+            }
+            int x = (int)Math.Round(Math.Max(area.Left, Math.Min(area.Right, pt.X + effective)));
+            return new Point(x, pt.Y);
+        }
+    }
+
+    void MoveFollowingPointer(Point pt) {
+        Edge prevEdge = edge;
+        Point target = ApplyGrabOffset(pt);
+        MoveTo(target);
+        if (edge != prevEdge) {
+            bool prevVert = prevEdge == Edge.Left || prevEdge == Edge.Right;
+            bool nextVert = edge == Edge.Left || edge == Edge.Right;
+            if (prevVert != nextVert) {
+                hasGrabOffset = false;
+                grabOffset = 0.0;
+            }
+            grabEdge = edge;
+        }
+    }
+
     protected override void OnMouseEnter(EventArgs e) {
-        if (mode == Mode.Idle && !dropping && MouseButtons == MouseButtons.None) Expand(true);
+        if (mode == Mode.Idle && !dropping && !suppressHoverUntilCollapsed && MouseButtons == MouseButtons.None)
+            Expand(true);
     }
 
     protected override void OnMouseLeave(EventArgs e) {
-        if (hover != -1) { hover = -1; Invalidate(); }
+        if (hover != -1) { hover = -1; PresentFrame(); }
         base.OnMouseLeave(e);
     }
 
@@ -345,19 +750,34 @@ sealed partial class Shelf : Form
         int i = Hit(e.Location);
         if (e.Button == MouseButtons.Right) { MenuAt(e.Location, i); return; }
         if (e.Button != MouseButtons.Left) return;
-        start = Cursor.Position;
-        if (!expanded || animation.Enabled || RailHit(e.Location) || i < 0) mode = Mode.Handle;
-        else {
-            selected = i; pressed = files[i]; mode = Mode.File; Invalidate();
+        start = ClientToScreenPoint(e.Location);
+        if (!expanded || animation.Enabled || RailHit(e.Location) || i < 0) {
+            BeginHandleGrab(start);
+        } else {
+            selected = i; pressed = files[i]; mode = Mode.File; PresentFrame();
             if (e.Clicks == 2) { mode = Mode.Idle; Reveal(pressed); }
         }
     }
 
     protected override void OnMouseMove(MouseEventArgs e) {
-        var pt = Cursor.Position;
-        if (mode == Mode.Moving) { MoveTo(pt); return; }
+        Point pt = ClientToScreenPoint(e.Location);
+        if (mode == Mode.Moving) {
+            MoveFollowingPointer(pt);
+            return;
+        }
         if (Math.Abs(start.X - pt.X) + Math.Abs(start.Y - pt.Y) > 6 && e.Button == MouseButtons.Left) {
-            if (mode == Mode.Handle) { mode = Mode.Moving; Expand(false); MoveTo(pt); return; }
+            if (mode == Mode.Handle) {
+                mode = Mode.Moving;
+                timer.Stop();
+                if (expanded || openness > 0.0001 || animation.Enabled) {
+                    suppressHoverUntilCollapsed = true;
+                }
+                if (expanded || (openness > 0.0001 && !animation.Enabled)) {
+                    StartTransition(false, DragShrinkDurationMs);
+                }
+                MoveFollowingPointer(pt);
+                return;
+            }
             if (mode == Mode.File) {
                 var draggedItem = pressed;
                 if (draggedItem != null) draggedItem.Refresh();
@@ -398,28 +818,35 @@ sealed partial class Shelf : Form
             }
         }
         int i = Hit(e.Location);
-        if (i != hover) { hover = i; Invalidate(); }
+        if (i != hover) { hover = i; PresentFrame(); }
         Cursor nextCursor = RailHit(e.Location) ? Cursors.SizeAll : (i >= 0 ? Cursors.Hand : Cursors.Default);
         if (Cursor != nextCursor) Cursor = nextCursor;
     }
 
     protected override void OnMouseUp(MouseEventArgs e) {
         if (mode == Mode.Moving) {
-            try { File.WriteAllLines(settings, new[] { ((int)edge).ToString(), ((int)Math.Round(fraction * 10000)).ToString(), Screen.FromRectangle(Bounds).DeviceName }); }
+            Rectangle liveBounds = LiveBounds();
+            try { File.WriteAllLines(settings, new[] { ((int)edge).ToString(), ((int)Math.Round(fraction * 10000)).ToString(), Screen.FromRectangle(liveBounds).DeviceName }); }
             catch (Exception ex) { ShowError("Could not save position: " + ex.Message); }
-        } else if (mode == Mode.Handle) Expand(true);
+        } else if (mode == Mode.Handle) {
+            Expand(true);
+        }
+        hasGrabOffset = false;
         mode = Mode.Idle;
     }
 
     protected override void OnMouseCaptureChanged(EventArgs e) {
-        if (!Capture && MouseButtons != MouseButtons.None && mode != Mode.Export) mode = Mode.Idle;
+        if (!Capture && MouseButtons != MouseButtons.None && mode != Mode.Export) {
+            hasGrabOffset = false;
+            mode = Mode.Idle;
+        }
         base.OnMouseCaptureChanged(e);
     }
 
     protected override void OnMouseWheel(MouseEventArgs e) {
         Expand(true); wheel += e.Delta;
         first = Math.Max(0, Math.Min(files.Length - CardCount, first - wheel / 120));
-        wheel %= 120; hover = Hit(e.Location); Invalidate();
+        wheel %= 120; hover = Hit(e.Location); PresentFrame();
     }
 
     protected override bool ProcessCmdKey(ref Message m, Keys keys) {

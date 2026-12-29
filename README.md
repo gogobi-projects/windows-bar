@@ -1,6 +1,6 @@
 # File Bank
 
-A small black shelf for the edge of your Windows desktop. Drag the bar along an edge or leave it wrapped around a corner. Hover to browse colored icons on a black panel and scroll to see more.
+A small black shelf for the edge of your Windows desktop. Drag the bar along an edge or leave it wrapped around a corner. When the shelf is open, drag its black margin to move it. The shelf shrinks as you drag. Hover to browse colored icons on a black panel and scroll to see more.
 
 ## Build and run
 
@@ -13,6 +13,8 @@ cd source
 ```
 
 Run `.\verify.ps1` from the same directory after building to check storage, drag and drop, scrolling, and docking. The UI tests briefly show a separate shelf and save test files under `source\work`.
+
+To check that icons stay anchored as the panel opens, run `..\perf\reveal.ps1 -Exe .\FileBank.exe` from the source directory. This test uses a temporary bank and checks the rendered pixels on all four edges.
 
 ## Using the shelf
 
