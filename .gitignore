@@ -1,0 +1,6 @@
+FileBankData/
+work/
+*.exe
+*.zip
+*.pdb
+.vs/
