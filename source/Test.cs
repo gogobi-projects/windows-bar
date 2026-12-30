@@ -74,9 +74,8 @@ class Test {
         public int ShownCount;
         public int HiddenCount;
         public int RefreshUsageCount;
+        public int SizeChangedCount;
         bool hasShownOnce;
-
-        public event EventHandler UserMoved;
 
         public FakeUsageMonitorForm() {
             FormBorderStyle = FormBorderStyle.None;
@@ -92,14 +91,9 @@ class Test {
             RefreshUsageCount++;
         }
 
-        public void SimulateUserMove(Point location) {
-            Location = location;
-            Application.DoEvents();
-            EventHandler handler = UserMoved;
-            if (handler != null) {
-                handler(this, EventArgs.Empty);
-            }
-            Application.DoEvents();
+        protected override void OnSizeChanged(EventArgs e) {
+            base.OnSizeChanged(e);
+            if (hasShownOnce) SizeChangedCount++;
         }
 
         protected override void OnVisibleChanged(EventArgs e) {
@@ -125,6 +119,29 @@ class Test {
             var thread = new System.Threading.Thread(delegate() {
                 if (!Disposed && Callback != null)
                     Callback();
+            });
+            thread.IsBackground = true;
+            thread.Start();
+            thread.Join(2000);
+        }
+
+        public void Dispose() {
+            Disposed = true;
+        }
+    }
+
+    sealed class FakeAgentCompletionWatcher : IDisposable {
+        public Action<string, string> Callback;
+        public bool Disposed;
+
+        public FakeAgentCompletionWatcher(Action<string, string> callback) {
+            Callback = callback;
+        }
+
+        public void FireFromBackgroundThread(string provider, string preview) {
+            var thread = new System.Threading.Thread(delegate() {
+                if (!Disposed && Callback != null)
+                    Callback(provider, preview);
             });
             thread.IsBackground = true;
             thread.Start();
@@ -2046,7 +2063,7 @@ class Test {
             Check(GetAny("chatPanel") == null && !BoolProp("ChatVisible") && factoryCalls == 0,
                 "Usage monitor starts lazy-uncreated and hidden");
 
-            // 1) ToggleChat(), 342x230 bounds, working area fit, linger immunity, Hide(), and instance reuse
+            // 1) ToggleChat(), smooth ~220ms unfurl/reverse without resizing layout, 342x230 bounds, linger immunity, Hide(), and instance reuse
             Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
             RunAny("ToggleChat");
             Application.DoEvents();
@@ -2056,36 +2073,61 @@ class Test {
             Check(BoolProp("ChatVisible") && panel != null && panel.Visible, "ToggleChat opens Usage monitor panel");
             Rectangle panelRect = LiveFormBounds(panel);
             Check(panelRect.Width == Math.Min(342, a.Width) && panelRect.Height == Math.Min(230, a.Height) && a.Contains(panelRect),
-                "Usage monitor opens at 342x230 inside working area (" + panelRect + ")");
+                "Usage monitor opens at fixed 342x230 inside working area (" + panelRect + ")");
+
+            // Verify smooth ~220ms unfurl from collapsed island outward without resizing panel layout
+            Pump(75);
+            double midMonitorOpen = (double)Get("monitorOpenness");
+            Form backdrop = Get("monitorBackdrop") as Form;
+            Check((bool)Get("monitorAnimActive") && midMonitorOpen > 0.0 && midMonitorOpen < 1.0 &&
+                  backdrop != null && backdrop.Visible && LiveFormBounds(panel).Size == panelRect.Size,
+                "Unfurl animates smoothly without resizing panel (" + midMonitorOpen.ToString("F2") + ")");
+            PumpUntil(() => !(bool)Get("monitorAnimActive"), 1000);
+            Check(!(bool)Get("monitorAnimActive") && (double)Get("monitorOpenness") == 1.0 &&
+                  createdPanels[0].SizeChangedCount == 0,
+                "Unfurl settles at 1.0 with zero panel size changes");
 
             Pump(550);
             Check(BoolProp("ChatVisible") && panel.Visible,
                 "Usage monitor stays visible past shelf linger timer");
 
+            var closeWatch = Stopwatch.StartNew();
             RunAny("ToggleChat");
             Application.DoEvents();
-            Check(!BoolProp("ChatVisible") && !panel.Visible && !panel.IsDisposed && factoryCalls == 1,
-                "Second ToggleChat hides Usage monitor via Hide() without disposing");
+            Check(!BoolProp("ChatVisible") && (bool)Get("monitorAnimActive"),
+                "Second ToggleChat starts smooth reverse close");
+            Pump(75);
+            double midMonitorClose = (double)Get("monitorOpenness");
+            Check(midMonitorClose > 0.0 && midMonitorClose < 1.0,
+                "Reverse close animates smoothly (" + midMonitorClose.ToString("F2") + ")");
+            PumpUntil(() => !(bool)Get("monitorAnimActive") && !panel.Visible, 1000);
+            long closeMs = closeWatch.ElapsedMilliseconds;
+            Check(!BoolProp("ChatVisible") && !panel.Visible && !panel.IsDisposed && factoryCalls == 1 &&
+                  (backdrop == null || !backdrop.Visible) && createdPanels[0].SizeChangedCount == 0 &&
+                  closeMs >= 160 && closeMs <= 600,
+                "Second ToggleChat completes reverse close (" + closeMs + "ms) and hides Usage monitor without disposing");
 
             RunAny("ToggleChat");
-            Application.DoEvents();
+            PumpUntil(() => !(bool)Get("monitorAnimActive"), 1000);
             Check(BoolProp("ChatVisible") && panel.Visible && ReferenceEquals(GetAny("chatPanel"), createdPanels[0]) && factoryCalls == 1,
                 "Third ToggleChat reuses same FakeUsageMonitorForm instance");
 
-            // Direct Hide() on panel syncs ChatVisible and reopens on first toggle
+            // Direct Hide() on panel syncs ChatVisible, collapses backdrop, and reopens on first toggle
             panel.Hide();
             Application.DoEvents();
             Check(!BoolProp("ChatVisible") && !panel.Visible && !panel.IsDisposed,
                 "Direct panel.Hide() updates ChatVisible to false");
+            PumpUntil(() => !(bool)Get("monitorAnimActive"), 1000);
+            Check(backdrop == null || !backdrop.Visible, "Backdrop collapses cleanly after direct panel.Hide()");
             RunAny("ToggleChat");
-            Application.DoEvents();
+            PumpUntil(() => !(bool)Get("monitorAnimActive"), 1000);
             Check(BoolProp("ChatVisible") && panel.Visible && ReferenceEquals(GetAny("chatPanel"), createdPanels[0]) && factoryCalls == 1,
                 "ToggleChat reopens immediately after direct Hide() reusing same panel");
             RunAny("ToggleChat");
-            Application.DoEvents();
+            PumpUntil(() => !(bool)Get("monitorAnimActive") && !panel.Visible, 1000);
             Check(!BoolProp("ChatVisible") && !panel.Visible, "Usage monitor closed before handle tests");
 
-            // 2) Double-click bare handle (collapsed, mid-expansion, expanded) toggles Usage monitor
+            // 2) Double-click bare handle (collapsed, mid-expansion, expanded) toggles Usage monitor and supports mid-unfurl reversal
             Run("Expand", false);
             PumpUntil(() => !AnimEnabled() && (double)Get("openness") == 0.0, 500);
             Point bareCollapsedCenter = RectCenter(LiveBounds());
@@ -2101,10 +2143,14 @@ class Test {
             AssertFakeUsageMonitorOnly(GetAny("chatPanel") as Form, createdPanels, "Bare collapsed handle double-click");
             Check(BoolProp("ChatVisible") && panel.Visible && factoryCalls == 1,
                 "Double-click bare collapsed handle opens Usage monitor");
-
+            Pump(75);
+            // Mid-unfurl double-click smoothly reverses back to closed
             SendDoubleClickScreen(bareCollapsedCenter);
+            Check(!BoolProp("ChatVisible") && (bool)Get("monitorAnimActive"),
+                "Double-click mid-unfurl starts smooth reverse close");
+            PumpUntil(() => !(bool)Get("monitorAnimActive") && !panel.Visible, 500);
             Check(!BoolProp("ChatVisible") && !panel.Visible && !panel.IsDisposed && factoryCalls == 1,
-                "Second double-click on handle hides Usage monitor");
+                "Second double-click on handle completes hide");
 
             // Mid-expansion double-click on bare handle
             Run("Expand", false);
@@ -2113,6 +2159,7 @@ class Test {
             Pump(45);
             Check(AnimEnabled(), "Bare handle is mid-expansion before double-click");
             SendDoubleClickScreen(bareCollapsedCenter);
+            PumpUntil(() => !(bool)Get("monitorAnimActive"), 500);
             Check(BoolProp("ChatVisible") && panel.Visible && factoryCalls == 1,
                 "Double-click bare handle mid-expansion opens Usage monitor");
 
@@ -2122,10 +2169,12 @@ class Test {
             Check(!(bool)Get("expanded") && (double)Get("openness") == 0.0,
                 "Shelf stays collapsed while Usage monitor is open");
             SendDoubleClickScreen(bareCollapsedCenter);
+            PumpUntil(() => !(bool)Get("monitorAnimActive") && !panel.Visible, 500);
             Check(!BoolProp("ChatVisible") && !panel.Visible,
                 "Double-click thin rail hides Usage monitor");
+            virtualCursor = Point.Empty;
 
-            // 3) Panel stays within working area across all 4 edges and 4 corners
+            // 3) Panel stays within working area and visually connected across all 4 edges and 4 corners
             Point[] edgeAndCornerPts = {
                 new Point(a.Left, a.Top + a.Height / 2),
                 new Point(a.Right - 1, a.Top + a.Height / 2),
@@ -2141,12 +2190,12 @@ class Test {
                 PumpUntil(() => !AnimEnabled(), 500);
                 Run("MoveTo", edgeAndCornerPts[i]);
                 RunAny("ToggleChat");
-                Pump(40);
+                PumpUntil(() => !(bool)Get("monitorAnimActive"), 500);
                 Rectangle pb = LiveFormBounds(panel);
                 Check(BoolProp("ChatVisible") && panel.Visible && pb.Width == Math.Min(342, a.Width) && pb.Height == Math.Min(230, a.Height) && a.Contains(pb),
                     "Usage monitor fits 342x230 inside working area at dock point " + i + " (" + pb + ")");
                 RunAny("ToggleChat");
-                Application.DoEvents();
+                PumpUntil(() => !(bool)Get("monitorAnimActive") && !panel.Visible, 500);
                 Check(!BoolProp("ChatVisible") && !panel.Visible, "Usage monitor hides at dock point " + i);
             }
             Check(factoryCalls == 1, "Same FakeUsageMonitorForm reused across all edges and corners");
@@ -2283,6 +2332,7 @@ class Test {
 
             // Double-click collapsed thin rail hides Usage monitor and restores normal shelf
             SendDoubleClickScreen(RectCenter(collapsedWhileChat));
+            PumpUntil(() => !(bool)Get("monitorAnimActive") && !panel.Visible, 500);
             Check(!BoolProp("ChatVisible") && !panel.Visible && !panel.IsDisposed,
                 "Double-click collapsed thin rail hides Usage monitor");
 
@@ -2318,6 +2368,7 @@ class Test {
                 "Double-click expanded handle with files opens Usage monitor");
             PumpUntil(() => !AnimEnabled() && (double)Get("openness") == 0.0, 500);
             SendDoubleClickScreen(RectCenter(LiveBounds()));
+            PumpUntil(() => !(bool)Get("monitorAnimActive") && !panel.Visible, 500);
             Check(!BoolProp("ChatVisible") && !panel.Visible,
                 "Second double-click on thin rail hides Usage monitor");
 
@@ -2334,6 +2385,7 @@ class Test {
                 "Double-click at scrollbar center of expanded bar opens Usage monitor");
             PumpUntil(() => !AnimEnabled() && (double)Get("openness") == 0.0, 500);
             SendDoubleClickScreen(RectCenter(LiveBounds()));
+            PumpUntil(() => !(bool)Get("monitorAnimActive") && !panel.Visible, 500);
             Check(!BoolProp("ChatVisible") && !panel.Visible,
                 "Thin rail closes Usage monitor after scrollbar-center double-click");
 
@@ -2349,6 +2401,7 @@ class Test {
                 "Double-click bar during file expansion opens Usage monitor");
             PumpUntil(() => !AnimEnabled() && (double)Get("openness") == 0.0, 500);
             SendDoubleClickScreen(RectCenter(LiveBounds()));
+            PumpUntil(() => !(bool)Get("monitorAnimActive") && !panel.Visible, 500);
             Check(!BoolProp("ChatVisible") && !panel.Visible,
                 "Thin rail closes Usage monitor after mid-expansion toggle");
 
@@ -2368,10 +2421,10 @@ class Test {
             Check(usageMenuItem != null, "Context menu includes Usage monitor item");
             Check(notifyMenuItem != null && notifyMenuItem.Checked, "Context menu includes notifications toggle defaulted to ON");
             usageMenuItem.PerformClick();
-            Application.DoEvents();
+            PumpUntil(() => !(bool)Get("monitorAnimActive"), 500);
             Check(BoolProp("ChatVisible") && panel.Visible, "Context menu Usage monitor item opens panel");
             RunAny("ToggleChat");
-            Application.DoEvents();
+            PumpUntil(() => !(bool)Get("monitorAnimActive") && !panel.Visible, 500);
             Check(!BoolProp("ChatVisible") && !panel.Visible, "ToggleChat hides panel after context menu open");
 
             // Expanded shelf across all 4 edges with files keeps Usage monitor inside working area
@@ -2386,12 +2439,12 @@ class Test {
                 Run("Expand", true);
                 PumpUntil(() => !AnimEnabled(), 500);
                 RunAny("ToggleChat");
-                Pump(40);
+                PumpUntil(() => !(bool)Get("monitorAnimActive"), 500);
                 Rectangle pb = LiveFormBounds(panel);
                 Check(BoolProp("ChatVisible") && panel.Visible && a.Contains(pb),
                     "Expanded shelf Usage monitor stays inside working area on edge " + e + " (" + pb + ")");
                 RunAny("ToggleChat");
-                Application.DoEvents();
+                PumpUntil(() => !(bool)Get("monitorAnimActive") && !panel.Visible, 500);
                 Check(!BoolProp("ChatVisible") && !panel.Visible, "Expanded edge " + e + " Usage monitor hidden");
             }
             VerifyBankContentsUnchanged(expectedBank, "After margin/handle/edge Usage monitor toggles");
@@ -2503,18 +2556,15 @@ class Test {
         string srcDir = Directory.CreateDirectory(Path.Combine(posRoot, "src")).FullName;
         string txt1 = Path.Combine(srcDir, "alpha.txt");
         File.WriteAllText(txt1, "Position test item");
-        string monitorSettingsPath = Path.Combine(posRoot, "monitor.txt");
-        string notifySettingsPath = Path.Combine(posRoot, "notifications.txt");
+        string legacyMonitorPath = Path.Combine(posRoot, "monitor.txt");
+        File.WriteAllLines(legacyMonitorPath, new[] { "100", "100" });
 
-        Rectangle secondScreen = new Rectangle(a.Right, a.Top, 800, 600);
-        Rectangle leftScreen = new Rectangle(a.Left - 800, a.Top, 800, 600);
-        Rectangle[] activeScreens = new[] { a, secondScreen };
         var createdPanels = new List<FakeUsageMonitorForm>();
-        var createdWatchers = new List<FakeCodexCompletionWatcher>();
+        var createdWatchers = new List<FakeAgentCompletionWatcher>();
 
-        FieldInfo watcherFactoryField = t.GetField("codexWatcherFactory", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
-        watcherFactoryField.SetValue(null, (Func<Action, IDisposable>)(cb => {
-            var w = new FakeCodexCompletionWatcher(cb);
+        FieldInfo agentFactoryField = t.GetField("agentWatcherFactory", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        agentFactoryField.SetValue(null, (Func<Action<string, string>, IDisposable>)(cb => {
+            var w = new FakeAgentCompletionWatcher(cb);
             createdWatchers.Add(w);
             return w;
         }));
@@ -2524,12 +2574,10 @@ class Test {
             createdPanels.Add(form);
             return form;
         };
-        Func<Rectangle[]> makeScreensProvider = () => activeScreens;
 
         try {
             Open(posRoot);
             SetAny("chatPanelFactory", makePanelFactory);
-            SetAny("screenWorkingAreasProvider", makeScreensProvider);
 
             var drop = new DragEventArgs(
                 new DataObject(DataFormats.FileDrop, new[] { txt1 }),
@@ -2540,199 +2588,232 @@ class Test {
             Dictionary<string, string> expectedBank = SnapshotBankContents();
             Check(expectedBank.Count == 1, "Position test bank holds 1 item");
 
-            // 1) Default near shelf until moved
+            // 1) Legacy monitor.txt is ignored and Reset monitor placement menu item is gone
             Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
-            RunAny("ToggleChat");
-            Application.DoEvents();
+            SendDoubleClickScreen(RectCenter(LiveBounds()));
+            PumpUntil(() => !(bool)Get("monitorAnimActive"), 500);
             FakeUsageMonitorForm panel = (FakeUsageMonitorForm)GetAny("chatPanel");
-            Check(!File.Exists(monitorSettingsPath), "monitor.txt absent before user moves monitor");
-            Rectangle defaultRightBounds = LiveFormBounds(panel);
-            Check(a.Contains(defaultRightBounds) && defaultRightBounds.Right < LiveBounds().Left,
-                "Default Usage monitor anchors left of right-docked shelf (" + defaultRightBounds + ")");
+            Form backdrop = Get("monitorBackdrop") as Form;
+            Rectangle rightPanel = LiveFormBounds(panel);
+            Rectangle rightRail = LiveBounds();
+            Check(rightPanel.Location != new Point(100, 100) && rightPanel.Right == rightRail.Left && a.Contains(rightPanel),
+                "Legacy monitor.txt ignored; monitor docks flush to right island (" + rightPanel + ")");
+            Check(backdrop != null && backdrop.Visible && LiveFormBounds(backdrop).IntersectsWith(rightRail) &&
+                  LiveFormBounds(backdrop).IntersectsWith(rightPanel),
+                "Visual bridge connects right island and monitor (" + LiveFormBounds(backdrop) + ")");
 
-            Run("MoveTo", new Point(a.Left, a.Top + a.Height / 2));
-            Application.DoEvents();
-            Rectangle defaultLeftBounds = LiveFormBounds(panel);
-            Check(LiveBounds().Left == a.Left && defaultLeftBounds.Left > LiveBounds().Right,
-                "Unmoved Usage monitor re-anchors when shelf moves to left edge (" + defaultLeftBounds + ")");
-
-            Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
-            Application.DoEvents();
             Run("MenuAt", new Point(4, 4), -1);
             Application.DoEvents();
             var menuStrip = (ContextMenuStrip)Get("menu");
             Check(FindContextMenuItem(menuStrip, "Reset monitor placement") == null,
-                "Reset monitor placement hidden before custom placement");
+                "Reset monitor placement removed from context menu");
             menuStrip.Close();
             Application.DoEvents();
 
-            // 2) Moving monitor onto active completion bubble updates bubble avoidance and saves setting adjacent to notifications.txt
-            FakeCodexCompletionWatcher watcher = createdWatchers[0];
-            watcher.FireFromBackgroundThread();
+            // 2) Click pulse preserved on original tab while monitor is open
+            Point tabGrabClient = new Point(rightRail.Width / 2, rightRail.Height / 2);
+            Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, tabGrabClient.X, tabGrabClient.Y, 0));
+            Check((bool)Get("pulseActive"), "Single press on original tab triggers click pulse while monitor open");
+            Pump(45);
+            Check((float)Get("pulseOffsetPx") > 0f && LiveFormBounds(panel).Right == LiveBounds().Left,
+                "Monitor tracks click pulse inward with island");
+            Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, tabGrabClient.X, tabGrabClient.Y, 0));
+            PumpUntil(() => !(bool)Get("pulseActive"), 400);
+            Check(BoolProp("ChatVisible") && !(bool)Get("expanded") && LiveFormBounds(panel).Right == LiveBounds().Left,
+                "After click pulse, monitor remains open and shelf remains collapsed");
+
+            // 3) Live edge & corner dragging along original tab moves monitor continuously without free placement
+            Point startScreen = RectCenter(LiveBounds());
+            Point grabClient = ScreenToClientHelper(startScreen);
+            Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, grabClient.X, grabClient.Y, 0));
+
+            Point[] dragWaypoints = {
+                new Point(a.Right - 1, a.Top + (a.Height * 3) / 4),
+                new Point(a.Right - 1, a.Bottom - 1),
+                new Point(a.Left + a.Width / 2, a.Bottom - 1),
+                new Point(a.Left, a.Bottom - 1),
+                new Point(a.Left, a.Top + a.Height / 2),
+                new Point(a.Left, a.Top),
+                new Point(a.Left + a.Width / 2, a.Top),
+                new Point(a.Right - 1, a.Top)
+            };
+            Rectangle prevPanel = LiveFormBounds(panel);
+            for (int i = 0; i < dragWaypoints.Length; i++) {
+                Point curRailPt = ScreenToClientHelper(dragWaypoints[i]);
+                Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, curRailPt.X, curRailPt.Y, 0));
+                Application.DoEvents();
+                Rectangle barNow = LiveBounds();
+                Rectangle monNow = LiveFormBounds(panel);
+                Rectangle bdNow = LiveFormBounds(backdrop);
+                Check(BoolProp("ChatVisible") && !(bool)Get("expanded") && monNow.Size == new Size(342, 230) && a.Contains(monNow),
+                    "Live drag waypoint " + i + " keeps monitor 342x230 inside working area (" + monNow + ")");
+                Check(monNow != prevPanel || i == 0, "Monitor follows dragged island at waypoint " + i);
+                Check(backdrop.Visible && bdNow.IntersectsWith(barNow) && bdNow.IntersectsWith(monNow),
+                    "Connector stays joined between island and monitor at waypoint " + i);
+                prevPanel = monNow;
+            }
+            Point finalUpClient = ScreenToClientHelper(dragWaypoints[dragWaypoints.Length - 1]);
+            Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, finalUpClient.X, finalUpClient.Y, 0));
+            Application.DoEvents();
+            Check(panel.SizeChangedCount == 0, "Live edge drag causes zero panel size/layout changes");
+
+            // Check corner smoothness: step across Bottom-Right corner without jump
+            Run("MoveTo", new Point(a.Right - 1, a.Bottom - 4));
+            Rectangle beforeCorner = LiveFormBounds(panel);
+            Run("MoveTo", new Point(a.Right - 4, a.Bottom - 1));
+            Rectangle afterCorner = LiveFormBounds(panel);
+            Check(Math.Abs(beforeCorner.X - afterCorner.X) <= 2 && Math.Abs(beforeCorner.Y - afterCorner.Y) <= 2,
+                "Corner transition across Bottom-Right stays continuous (" + beforeCorner + " -> " + afterCorner + ")");
+            Check(afterCorner.Right == a.Right - 18 && afterCorner.Bottom == a.Bottom - 18,
+                "Corner monitor sits flush inside 18px corner arms (" + afterCorner + ")");
+
+            // Check all 4 edges & 4 corners flush invariants + completion bubble avoidance
+            FakeAgentCompletionWatcher watcher = createdWatchers[0];
+            watcher.FireFromBackgroundThread("Codex", "Bubble avoidance test");
             PumpUntil(() => {
                 Form b = GetBubbleForm();
                 return b != null && b.Visible && (double)BubbleProp(b, "CurrentAlpha") > 200.0;
             }, 800);
             Form bubble = GetBubbleForm();
-            Rectangle bubbleBeforeMove = LiveFormBounds(bubble);
-            Point overlapLoc = new Point(
-                Math.Max(a.Left, Math.Min(a.Right - 342, bubbleBeforeMove.X - 24)),
-                Math.Max(a.Top, Math.Min(a.Bottom - 230, bubbleBeforeMove.Y - 24)));
-            panel.SimulateUserMove(overlapLoc);
 
-            Rectangle bubbleAfterMove = LiveFormBounds(bubble);
-            Rectangle monitorAfterMove = LiveFormBounds(panel);
-            Check(monitorAfterMove.Location == overlapLoc, "UserMoved preserves custom location on primary screen");
-            Check(a.Contains(bubbleAfterMove) && !bubbleAfterMove.IntersectsWith(monitorAfterMove),
-                "Active completion bubble moves to avoid dragged Usage monitor (" + bubbleAfterMove + ")");
-            Check(File.Exists(monitorSettingsPath) && Path.GetDirectoryName(monitorSettingsPath) == Path.GetDirectoryName(notifySettingsPath),
-                "Monitor location persisted adjacent to notifications.txt");
-            VerifyBankContentsUnchanged(expectedBank, "After saving custom monitor location");
-
-            // 3) Custom location across secondary screen preserved across hover, notifications, shelf move, display updates, reopen & restart
-            Point customSecondLoc = new Point(secondScreen.Left + 90, secondScreen.Top + 70);
-            panel.SimulateUserMove(customSecondLoc);
-            Check(LiveFormBounds(panel).Location == customSecondLoc && secondScreen.Contains(LiveFormBounds(panel)),
-                "Usage monitor preserved on secondary screen (" + LiveFormBounds(panel) + ")");
-
-            // Hover & Expand attempt must not reanchor custom monitor
-            Run("OnMouseEnter", EventArgs.Empty);
-            Run("Expand", true);
-            Pump(60);
-            Check(LiveFormBounds(panel).Location == customSecondLoc && !(bool)Get("expanded"),
-                "Hover/expand does not reanchor custom Usage monitor and keeps shelf collapsed");
-
-            // Notifications must not reanchor custom monitor
-            watcher.FireFromBackgroundThread();
-            PumpUntil(() => bubble.Visible, 500);
-            Check(LiveFormBounds(panel).Location == customSecondLoc,
-                "Codex notification does not reanchor custom Usage monitor");
-
-            // Moving FileBank bar across all 4 edges keeps bar edge-docked and monitor at customSecondLoc
-            Point[] edgeMoves = {
+            Point[] allDocks = {
                 new Point(a.Left, a.Top + a.Height / 2),
+                new Point(a.Right - 1, a.Top + a.Height / 2),
                 new Point(a.Left + a.Width / 2, a.Top),
                 new Point(a.Left + a.Width / 2, a.Bottom - 1),
-                new Point(a.Right - 1, a.Top + a.Height / 2)
+                new Point(a.Left, a.Top),
+                new Point(a.Right - 1, a.Top),
+                new Point(a.Left, a.Bottom - 1),
+                new Point(a.Right - 1, a.Bottom - 1)
             };
-            for (int e = 0; e < edgeMoves.Length; e++) {
-                Run("MoveTo", edgeMoves[e]);
+            for (int d = 0; d < allDocks.Length; d++) {
+                Run("MoveTo", allDocks[d]);
                 Application.DoEvents();
-                Rectangle barRect = LiveBounds();
-                bool docked =
-                    (e == 0 && barRect.Left == a.Left) ||
-                    (e == 1 && barRect.Top == a.Top) ||
-                    (e == 2 && barRect.Bottom == a.Bottom) ||
-                    (e == 3 && barRect.Right == a.Right);
-                Check(docked && LiveFormBounds(panel).Location == customSecondLoc,
-                    "FileBank bar stays edge-docked (" + barRect + ") while custom monitor stays at " + customSecondLoc);
+                Rectangle railD = LiveBounds();
+                Rectangle monD = LiveFormBounds(panel);
+                Rectangle bubD = LiveFormBounds(bubble);
+                bool flush =
+                    (d == 0 && monD.Left == railD.Right) ||
+                    (d == 1 && monD.Right == railD.Left) ||
+                    (d == 2 && monD.Top == railD.Bottom) ||
+                    (d == 3 && monD.Bottom == railD.Top) ||
+                    (d == 4 && monD.Left == a.Left + 18 && monD.Top == a.Top + 18) ||
+                    (d == 5 && monD.Right == a.Right - 18 && monD.Top == a.Top + 18) ||
+                    (d == 6 && monD.Left == a.Left + 18 && monD.Bottom == a.Bottom - 18) ||
+                    (d == 7 && monD.Right == a.Right - 18 && monD.Bottom == a.Bottom - 18);
+                bool disjointFromIsland = d < 4
+                    ? !monD.IntersectsWith(railD)
+                    : !(bool)Run("ContainsShelfPoint", new Point(
+                        (d == 4 || d == 6 ? monD.Left + 1 : monD.Right - 2) - railD.Left,
+                        (d == 4 || d == 5 ? monD.Top + 1 : monD.Bottom - 2) - railD.Top));
+                Check(flush && a.Contains(monD) && disjointFromIsland,
+                    "Dock point " + d + " connects monitor flush to island (" + monD + ")");
+                Check(a.Contains(bubD) && !bubD.IntersectsWith(monD),
+                    "Completion bubble avoids docked monitor at point " + d);
             }
 
-            // Display update while secondary screen still connected preserves custom location
-            SendDisplayChangeMsg();
-            Check(LiveFormBounds(panel).Location == customSecondLoc,
-                "Display update with connected secondary screen preserves custom monitor location");
-
-            // Reopen preserves custom location
-            RunAny("ToggleChat");
-            Application.DoEvents();
-            Check(!BoolProp("ChatVisible"), "Monitor hidden before reopen check");
-            RunAny("ToggleChat");
-            Application.DoEvents();
-            Check(BoolProp("ChatVisible") && LiveFormBounds(panel).Location == customSecondLoc,
-                "Reopening Usage monitor preserves custom secondary screen location");
-
-            // Restart preserves custom location
-            f.Close();
-            Open(posRoot);
-            SetAny("chatPanelFactory", makePanelFactory);
-            SetAny("screenWorkingAreasProvider", makeScreensProvider);
-            RunAny("ToggleChat");
-            Application.DoEvents();
-            panel = (FakeUsageMonitorForm)GetAny("chatPanel");
-            Check(BoolProp("ChatVisible") && LiveFormBounds(panel).Location == customSecondLoc,
-                "Restarting Shelf preserves custom secondary screen location");
-
-            // 4) Disconnected display clamps custom location onto remaining screen on display update, reopen, and restart
-            activeScreens = new[] { a };
-            SendDisplayChangeMsg();
-            Rectangle clampedLive = LiveFormBounds(panel);
-            Check(a.Contains(clampedLive) && clampedLive.Size == new Size(342, 230),
-                "Disconnecting secondary screen clamps visible monitor inside primary screen (" + clampedLive + ")");
-
-            RunAny("ToggleChat");
-            Application.DoEvents();
-            RunAny("ToggleChat");
-            Application.DoEvents();
-            Check(a.Contains(LiveFormBounds(panel)),
-                "Reopening with disconnected secondary screen clamps monitor inside primary screen");
-
-            f.Close();
-            Open(posRoot);
-            SetAny("chatPanelFactory", makePanelFactory);
-            SetAny("screenWorkingAreasProvider", makeScreensProvider);
-            RunAny("ToggleChat");
-            Application.DoEvents();
-            panel = (FakeUsageMonitorForm)GetAny("chatPanel");
-            Check(a.Contains(LiveFormBounds(panel)),
-                "Restarting with disconnected secondary screen clamps monitor inside primary screen");
-
-            // Reconnecting secondary screen restores saved multi-monitor location
-            activeScreens = new[] { a, secondScreen };
-            SendDisplayChangeMsg();
-            Check(LiveFormBounds(panel).Location == customSecondLoc,
-                "Reconnecting secondary screen restores saved custom location");
-
-            // Negative-coordinate screen (monitor left of primary) persists across restart and clamps when disconnected
-            activeScreens = new[] { a, leftScreen };
-            Point customLeftLoc = new Point(leftScreen.Left + 60, leftScreen.Top + 40);
-            panel.SimulateUserMove(customLeftLoc);
-            f.Close();
-            Open(posRoot);
-            SetAny("chatPanelFactory", makePanelFactory);
-            SetAny("screenWorkingAreasProvider", makeScreensProvider);
-            RunAny("ToggleChat");
-            Application.DoEvents();
-            panel = (FakeUsageMonitorForm)GetAny("chatPanel");
-            Check(LiveFormBounds(panel).Location == customLeftLoc,
-                "Negative-coordinate screen location preserved across restart (" + LiveFormBounds(panel) + ")");
-
-            activeScreens = new[] { a };
-            SendDisplayChangeMsg();
-            Check(a.Contains(LiveFormBounds(panel)),
-                "Disconnecting negative-coordinate screen clamps monitor into primary screen");
-
-            // 5) Right-click menu reset monitor placement restores default shelf-anchored placement
-            Run("MenuAt", new Point(4, 4), -1);
-            Application.DoEvents();
-            menuStrip = (ContextMenuStrip)Get("menu");
-            ToolStripItem resetItem = FindContextMenuItem(menuStrip, "Reset monitor placement");
-            Check(resetItem != null, "Context menu includes Reset monitor placement when custom location set");
-            resetItem.PerformClick();
-            Application.DoEvents();
-
-            Rectangle resetBounds = LiveFormBounds(panel);
-            Check(!File.Exists(monitorSettingsPath), "Reset monitor placement removes monitor.txt");
-            Check(a.Contains(resetBounds) && resetBounds.Right < LiveBounds().Left,
-                "Reset monitor placement snaps visible monitor back near shelf (" + resetBounds + ")");
-
-            Run("MoveTo", new Point(a.Left, a.Top + a.Height / 2));
-            Application.DoEvents();
-            Check(LiveFormBounds(panel).Left > LiveBounds().Right,
-                "After reset, Usage monitor follows shelf again");
-
-            Run("MenuAt", new Point(4, 4), -1);
-            Application.DoEvents();
-            menuStrip = (ContextMenuStrip)Get("menu");
-            Check(FindContextMenuItem(menuStrip, "Reset monitor placement") == null,
-                "Reset monitor placement hidden again after reset");
-            menuStrip.Close();
-            Application.DoEvents();
+            // Double click island again (on corner arm) closes smoothly in ~220ms; restart preserves bank data
+            Rectangle finalRail = LiveBounds();
+            SendDoubleClickScreen(new Point(finalRail.Right - 6, finalRail.Bottom - 6));
+            PumpUntil(() => !(bool)Get("monitorAnimActive") && !panel.Visible, 1000);
+            Check(!BoolProp("ChatVisible") && !panel.Visible && !backdrop.Visible,
+                "Second double-click closes monitor and backdrop cleanly");
+            Check(File.ReadAllLines(legacyMonitorPath).Length == 2,
+                "Legacy monitor.txt left untouched (ignored)");
 
             VerifyBankContentsUnchanged(expectedBank, "End of Usage monitor position tests");
+            f.Close();
+            Open(posRoot);
+            VerifyBankContentsUnchanged(expectedBank, "After restart with ignored monitor.txt");
+            Check(GetAny("chatPanel") == null && !BoolProp("ChatVisible"),
+                "Restarted Shelf starts with monitor hidden");
         } finally {
-            watcherFactoryField.SetValue(null, null);
+            agentFactoryField.SetValue(null, null);
             if (f != null && !f.IsDisposed) f.Close();
+        }
+    }
+
+    static Point ScreenToClientHelper(Point screenPt) {
+        Rectangle lb = LiveBounds();
+        return new Point(screenPt.X - lb.X, screenPt.Y - lb.Y);
+    }
+
+    static string RenderBubbleIconSignature(Form bubble, int providerKindValue) {
+        Type bubbleType = bubble.GetType();
+        Type enumType = bubbleType.GetNestedType("AgentProvider", BindingFlags.NonPublic | BindingFlags.Public);
+        object enumVal = Enum.ToObject(enumType, providerKindValue);
+        MethodInfo drawIcon = bubbleType.GetMethod("DrawProviderIcon", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        using (var bmp = new Bitmap(20, 20, PixelFormat.Format32bppPArgb))
+        using (var g = Graphics.FromImage(bmp)) {
+            g.Clear(Color.Black);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            drawIcon.Invoke(null, new object[] { g, enumVal, new RectangleF(2f, 2f, 16f, 16f) });
+            var sb = new System.Text.StringBuilder(20 * 20);
+            int nonBlack = 0;
+            for (int y = 0; y < 20; y++) {
+                for (int x = 0; x < 20; x++) {
+                    Color c = bmp.GetPixel(x, y);
+                    int lum = (c.R + c.G + c.B) / 3;
+                    if (lum > 18) nonBlack++;
+                    sb.Append(lum > 140 ? '#' : (lum > 40 ? '+' : '.'));
+                }
+            }
+            Check(nonBlack >= 12, "Provider icon " + providerKindValue + " draws visible pixels (" + nonBlack + ")");
+            return sb.ToString();
+        }
+    }
+
+    static void SaveBubbleGallery(Form bubble) {
+        MethodInfo drawContent = bubble.GetType().GetMethod("DrawBubbleContent", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        MethodInfo notifyMethod = bubble.GetType().GetMethod("Notify", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null,
+            new[] {
+                typeof(string),
+                typeof(string),
+                bubble.GetType().GetNestedType("AnchorEdge", BindingFlags.NonPublic | BindingFlags.Public),
+                typeof(Rectangle),
+                typeof(Rectangle),
+                typeof(Rectangle)
+            }, null);
+        MethodInfo dismissMethod = bubble.GetType().GetMethod("DismissImmediate", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        MethodInfo setPreviewsMethod = bubble.GetType().GetMethod("SetShowPreviews", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        object rightEdge = Enum.ToObject(bubble.GetType().GetNestedType("AnchorEdge", BindingFlags.NonPublic | BindingFlags.Public), 1);
+
+        var samples = new[] {
+            new KeyValuePair<string, string>("Codex", "Refactored CompletionBubble.cs with distinct icons, rounded card layout, and bounded burst queue so rapid multi-agent completions stay legible without losing replies."),
+            new KeyValuePair<string, string>("Antigravity", "Verified clamping across all four screen edges and avoided overlapping the active Usage monitor window."),
+            new KeyValuePair<string, string>("Claude", "All unit tests pass."),
+            new KeyValuePair<string, string>("Gemini", "Checked sanitization for multi-line whitespace and control characters across long identifiers like exceedingly_long_symbol_name_that_ellipsizes_cleanly."),
+            new KeyValuePair<string, string>("CustomAgent", "")
+        };
+
+        using (var canvas = new Bitmap(320, 440, PixelFormat.Format32bppArgb))
+        using (var g = Graphics.FromImage(canvas)) {
+            g.Clear(Color.FromArgb(22, 26, 32));
+            int y = 16;
+            for (int i = 0; i < samples.Length; i++) {
+                dismissMethod.Invoke(bubble, null);
+                setPreviewsMethod.Invoke(bubble, new object[] { true });
+                notifyMethod.Invoke(bubble, new object[] {
+                    samples[i].Key,
+                    samples[i].Value,
+                    rightEdge,
+                    new Rectangle(1200, 300, 18, 160),
+                    new Rectangle(0, 0, 1280, 800),
+                    Rectangle.Empty
+                });
+                Size sz = (Size)BubbleProp(bubble, "CompactSize");
+                using (var card = new Bitmap(sz.Width, sz.Height, PixelFormat.Format32bppPArgb)) {
+                    using (var cg = Graphics.FromImage(card)) {
+                        cg.Clear(Color.Transparent);
+                        drawContent.Invoke(bubble, new object[] { cg, sz.Width, sz.Height });
+                    }
+                    g.DrawImageUnscaled(card, 20, y);
+                    y += sz.Height + 14;
+                }
+            }
+            dismissMethod.Invoke(bubble, null);
+            canvas.Save(@"work\bubble_gallery.png", ImageFormat.Png);
         }
     }
 
@@ -2742,11 +2823,14 @@ class Test {
         string txt1 = Path.Combine(srcDir, "one.txt");
         File.WriteAllText(txt1, "Completion test file");
 
-        var createdWatchers = new List<FakeCodexCompletionWatcher>();
-        FieldInfo watcherFactoryField = t.GetField("codexWatcherFactory", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
-        Check(watcherFactoryField != null, "Shelf.codexWatcherFactory static field exists");
-        watcherFactoryField.SetValue(null, (Func<Action, IDisposable>)(cb => {
-            var w = new FakeCodexCompletionWatcher(cb);
+        var createdWatchers = new List<FakeAgentCompletionWatcher>();
+        FieldInfo agentFactoryField = t.GetField("agentWatcherFactory", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        FieldInfo legacyFactoryField = t.GetField("codexWatcherFactory", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        Check(agentFactoryField != null, "Shelf.agentWatcherFactory static field exists");
+        Check(legacyFactoryField != null, "Shelf.codexWatcherFactory legacy static field preserved");
+
+        agentFactoryField.SetValue(null, (Func<Action<string, string>, IDisposable>)(cb => {
+            var w = new FakeAgentCompletionWatcher(cb);
             createdWatchers.Add(w);
             return w;
         }));
@@ -2754,10 +2838,10 @@ class Test {
         try {
             Open(notifyRoot);
             Check(createdWatchers.Count == 1 && ReferenceEquals(Get("codexWatcher"), createdWatchers[0]) && !createdWatchers[0].Disposed,
-                "Codex completion watcher wired on Shelf startup");
+                "Agent completion watcher wired on Shelf startup");
             Check(GetBubbleForm() == null, "Completion bubble starts lazy-uncreated");
 
-            FakeCodexCompletionWatcher watcher = createdWatchers[0];
+            FakeAgentCompletionWatcher watcher = createdWatchers[0];
             var createdMonitors = new List<FakeUsageMonitorForm>();
             SetAny("chatPanelFactory", (Func<Form>)(() => {
                 var m = new FakeUsageMonitorForm();
@@ -2765,7 +2849,7 @@ class Test {
                 return m;
             }));
 
-            // 1) Background callback -> BeginInvoke on UI -> compact black rounded non-activating topmost pass-through bubble
+            // 1) Background callback -> BeginInvoke on UI -> compact black rounded non-activating topmost pass-through bubble with preview
             Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
             using (var focusOwner = new Form()) {
                 focusOwner.FormBorderStyle = FormBorderStyle.None;
@@ -2782,18 +2866,22 @@ class Test {
                 IntPtr focusBefore = GetFocus();
                 Form activeBefore = Form.ActiveForm;
 
-                watcher.FireFromBackgroundThread();
+                watcher.FireFromBackgroundThread("Codex", "Line one\t\nwith\u0007 control\r\n\r\nand extra   spaces that continues onto a second line and eventually overflows cleanly");
                 PumpUntil(() => {
                     Form b = GetBubbleForm();
                     return b != null && b.Visible && (double)BubbleProp(b, "CurrentAlpha") > 200.0;
                 }, 800);
 
                 Form bubble = GetBubbleForm();
-                Check(bubble != null && bubble.Visible, "Completion bubble appears from background callback");
-                Check((string)BubbleProp(bubble, "DisplayText") == "Codex finished", "Completion bubble text is 'Codex finished'");
+                Check(bubble != null && bubble.Visible, "Completion bubble appears from background (provider, preview) callback");
+                Check((string)BubbleProp(bubble, "CurrentProvider") == "Codex", "Completion bubble normalizes provider name");
+                Check(((string)BubbleProp(bubble, "CurrentPreview")).IndexOf('\n') < 0 &&
+                      ((string)BubbleProp(bubble, "CurrentPreview")).IndexOf('\u0007') < 0 &&
+                      ((string)BubbleProp(bubble, "CurrentPreview")).StartsWith("Line one with control and extra spaces", StringComparison.Ordinal),
+                    "Completion bubble sanitizes preview to plain single-paragraph text");
                 Size compact = (Size)BubbleProp(bubble, "CompactSize");
-                Check(compact.Width > 80 && compact.Width <= 200 && compact.Height >= 26 && compact.Height <= 44,
-                    "Completion bubble has compact size (" + compact + ")");
+                Check(compact.Width >= 140 && compact.Width <= 280 && compact.Height >= 50 && compact.Height <= 90,
+                    "Completion preview card has compact 2-line size (" + compact + ")");
                 int defaultHold = (int)BubbleField(bubble, "holdMs");
                 Check(defaultHold >= 3500 && defaultHold <= 4500, "Completion bubble default dismiss hold is ~4s (" + defaultHold + "ms)");
 
@@ -2804,15 +2892,25 @@ class Test {
                       GetFocus() == focusBefore && inputBox.Focused,
                     "Completion bubble does not steal focus, textbox focus, or foreground activation");
 
+                // Distinct icons for Codex, Antigravity, Claude, Gemini, and generic fallback + screenshot gallery
+                var sigs = new HashSet<string>();
+                for (int pk = 0; pk <= 4; pk++) {
+                    sigs.Add(RenderBubbleIconSignature(bubble, pk));
+                }
+                Check(sigs.Count == 5, "All 5 hand-drawn provider icons produce distinct rendered shapes");
+                SaveBubbleGallery(bubble);
+                Check(File.Exists(@"work\bubble_gallery.png"), "Rendered bubble gallery screenshot saved");
+
                 // Also verify when Shelf itself is active/foreground before completion fires
                 bubble.GetType().GetMethod("DismissImmediate", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(bubble, null);
                 f.Activate();
                 Application.DoEvents();
                 IntPtr fgShelfBefore = GetForegroundWindow();
                 Form activeShelfBefore = Form.ActiveForm;
-                watcher.FireFromBackgroundThread();
+                watcher.FireFromBackgroundThread("Antigravity", "Ready for review");
                 PumpUntil(() => bubble.Visible && (double)BubbleProp(bubble, "CurrentAlpha") > 200.0, 800);
-                Check(bubble.Visible && !bubble.ContainsFocus && Form.ActiveForm == activeShelfBefore &&
+                Check(bubble.Visible && (string)BubbleProp(bubble, "CurrentProvider") == "Antigravity" &&
+                      !bubble.ContainsFocus && Form.ActiveForm == activeShelfBefore &&
                       GetForegroundWindow() == fgShelfBefore,
                     "Completion bubble does not steal focus or foreground when Shelf is active");
 
@@ -2868,30 +2966,75 @@ class Test {
             Run("Expand", false);
             PumpUntil(() => !AnimEnabled(), 400);
 
-            // 3) Burst coalescing, smooth fade-out & auto-dismissal
+            // 3) Burst queue preserves distinct replies, bounded queue caps size, smooth fade-out & auto-dismissal
             activeBubble.GetType().GetMethod("DismissImmediate", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(activeBubble, null);
-            SetBubbleField(activeBubble, "holdMs", 220);
-            SetBubbleField(activeBubble, "fadeInDurationMs", 60.0);
-            SetBubbleField(activeBubble, "fadeOutDurationMs", 120.0);
+            SetBubbleField(activeBubble, "holdMs", 140);
+            SetBubbleField(activeBubble, "burstHoldMs", 140);
+            SetBubbleField(activeBubble, "fadeInDurationMs", 50.0);
+            SetBubbleField(activeBubble, "fadeOutDurationMs", 140.0);
 
-            for (int k = 0; k < 5; k++) {
-                watcher.FireFromBackgroundThread();
+            watcher.FireFromBackgroundThread("codex", "First distinct reply");
+            watcher.FireFromBackgroundThread("agy", "Second distinct reply");
+            watcher.FireFromBackgroundThread("claude-code", "Third distinct reply");
+            watcher.FireFromBackgroundThread("gemini-cli", "Fourth distinct reply");
+            watcher.FireFromBackgroundThread("CustomHelper", "Fifth distinct reply");
+
+            PumpUntil(() => activeBubble.Visible && (string)BubbleProp(activeBubble, "CurrentProvider") == "Codex", 400);
+            var seenProviders = new List<string>();
+            var seenPreviews = new List<string>();
+            seenProviders.Add((string)BubbleProp(activeBubble, "CurrentProvider"));
+            seenPreviews.Add((string)BubbleProp(activeBubble, "CurrentPreview"));
+
+            Stopwatch burstSw = Stopwatch.StartNew();
+            while (burstSw.ElapsedMilliseconds < 2500 && (activeBubble.Visible || (int)BubbleProp(activeBubble, "QueuedCount") > 0)) {
+                Application.DoEvents();
+                string p = (string)BubbleProp(activeBubble, "CurrentProvider");
+                string pv = (string)BubbleProp(activeBubble, "CurrentPreview");
+                if (activeBubble.Visible && seenProviders[seenProviders.Count - 1] != p) {
+                    seenProviders.Add(p);
+                    seenPreviews.Add(pv);
+                }
+                MsgWaitForMultipleObjects(0, IntPtr.Zero, false, 15, QS_ALLINPUT);
             }
-            PumpUntil(() => activeBubble.Visible && !(bool)BubbleProp(activeBubble, "IsFadingIn"), 400);
-            Check(ReferenceEquals(GetBubbleForm(), activeBubble) && activeBubble.Visible,
-                "Burst of completions coalesces into single visible bubble");
+            Check(seenProviders.Count == 5 &&
+                  seenProviders[0] == "Codex" &&
+                  seenProviders[1] == "Antigravity" &&
+                  seenProviders[2] == "Claude" &&
+                  seenProviders[3] == "Gemini" &&
+                  seenProviders[4] == "CustomHelper",
+                "Burst preserves all distinct provider replies in order (" + string.Join(",", seenProviders.ToArray()) + ")");
+            Check(seenPreviews[0] == "First distinct reply" && seenPreviews[4] == "Fifth distinct reply",
+                "Burst preserves distinct reply preview text without loss");
+            Check(!activeBubble.Visible && !(bool)BubbleProp(activeBubble, "IsActive"),
+                "Completion bubble auto-dismisses after burst drains");
 
-            // Wait until fade-out begins, then fire another completion to verify smooth reverse back to visible
+            // Oversized burst stays bounded
+            SetBubbleField(activeBubble, "holdMs", 400);
+            SetBubbleField(activeBubble, "burstHoldMs", 400);
+            for (int k = 0; k < 16; k++) {
+                watcher.FireFromBackgroundThread("Codex", "Burst reply #" + k);
+            }
+            PumpUntil(() => activeBubble.Visible, 400);
+            int qCount = (int)BubbleProp(activeBubble, "QueuedCount");
+            Check(qCount <= 8 && qCount >= 1, "Oversized burst stays bounded in bubble queue (QueuedCount=" + qCount + ")");
+            activeBubble.GetType().GetMethod("DismissImmediate", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(activeBubble, null);
+
+            // Fade-out reversal check
+            SetBubbleField(activeBubble, "holdMs", 150);
+            SetBubbleField(activeBubble, "burstHoldMs", 150);
+            SetBubbleField(activeBubble, "fadeInDurationMs", 60.0);
+            SetBubbleField(activeBubble, "fadeOutDurationMs", 160.0);
+            watcher.FireFromBackgroundThread("Claude", "First fade test");
             PumpUntil(() => (bool)BubbleProp(activeBubble, "IsFadingOut"), 600);
             Check((bool)BubbleProp(activeBubble, "IsFadingOut") && activeBubble.Visible,
                 "Completion bubble enters smooth fade-out after hold interval");
             double alphaDuringFadeOut = (double)BubbleProp(activeBubble, "CurrentAlpha");
-            watcher.FireFromBackgroundThread();
+            watcher.FireFromBackgroundThread("Gemini", "Reversal reply");
             Pump(30);
-            Check(activeBubble.Visible && !(bool)BubbleProp(activeBubble, "IsFadingOut") && (double)BubbleProp(activeBubble, "CurrentAlpha") >= alphaDuringFadeOut,
-                "Completion during fade-out coalesces smoothly without resetting to hidden");
-
-            // Let burst settle and verify full fade-out and auto-dismiss
+            Check(activeBubble.Visible && !(bool)BubbleProp(activeBubble, "IsFadingOut") &&
+                  (double)BubbleProp(activeBubble, "CurrentAlpha") >= alphaDuringFadeOut &&
+                  (string)BubbleProp(activeBubble, "CurrentProvider") == "Gemini",
+                "Completion during fade-out reverses smoothly to new reply without resetting to hidden");
             PumpUntil(() => !activeBubble.Visible, 900);
             Check(!activeBubble.Visible && !(bool)BubbleProp(activeBubble, "IsActive"),
                 "Completion bubble auto-dismisses after hold + fade-out");
@@ -2904,9 +3047,9 @@ class Test {
             FakeUsageMonitorForm monitor = createdMonitors[0];
             int refreshBefore = monitor.RefreshUsageCount;
 
-            watcher.FireFromBackgroundThread();
+            watcher.FireFromBackgroundThread("Codex", "Refresh check");
             PumpUntil(() => monitor.RefreshUsageCount > refreshBefore && activeBubble.Visible, 500);
-            Check(monitor.RefreshUsageCount == refreshBefore + 1, "Visible Usage monitor refreshes on Codex completion");
+            Check(monitor.RefreshUsageCount == refreshBefore + 1, "Visible Usage monitor refreshes on Agent completion");
             Check(a.Contains(LiveFormBounds(activeBubble)) && !LiveFormBounds(activeBubble).IntersectsWith(LiveFormBounds(monitor)),
                 "Completion bubble avoids overlapping visible Usage monitor");
 
@@ -2914,27 +3057,50 @@ class Test {
             Application.DoEvents();
             Check(!BoolProp("ChatVisible"), "Usage monitor hidden before off-visibility refresh check");
             int refreshWhenHidden = monitor.RefreshUsageCount;
-            watcher.FireFromBackgroundThread();
+            watcher.FireFromBackgroundThread("Codex", "Hidden refresh check");
             PumpUntil(() => activeBubble.Visible, 500);
             Check(monitor.RefreshUsageCount == refreshWhenHidden, "Hidden Usage monitor is not refreshed on completion");
 
-            // 5) Context menu notifications toggle (default ON -> OFF dismisses bubble & persists; still refreshes visible usage; ON re-enables)
+            // 5) Context menu: Agent notifications + Show reply previews (hiding clears old text, persists across restart)
+            activeBubble.GetType().GetMethod("DismissImmediate", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(activeBubble, null);
+            SetBubbleField(activeBubble, "holdMs", 1500);
+            watcher.FireFromBackgroundThread("Claude", "Secret reply preview");
+            PumpUntil(() => activeBubble.Visible && (string)BubbleProp(activeBubble, "CurrentPreview") == "Secret reply preview", 500);
+
             Run("MenuAt", new Point(4, 4), -1);
             Application.DoEvents();
             var menuStrip = (ContextMenuStrip)Get("menu");
-            ToolStripMenuItem notifyToggle = null;
-            foreach (ToolStripItem mi in menuStrip.Items) {
-                if (mi.Text != null && mi.Text.IndexOf("notifications", StringComparison.OrdinalIgnoreCase) >= 0) {
-                    notifyToggle = mi as ToolStripMenuItem;
-                    break;
-                }
-            }
-            Check(notifyToggle != null && notifyToggle.Checked, "Notifications menu toggle starts checked ON");
+            ToolStripMenuItem notifyToggle = FindContextMenuItem(menuStrip, "Agent notifications") as ToolStripMenuItem;
+            ToolStripMenuItem previewToggle = FindContextMenuItem(menuStrip, "Show reply previews") as ToolStripMenuItem;
+            Check(notifyToggle != null && notifyToggle.Checked, "Agent notifications menu toggle starts checked ON");
+            Check(previewToggle != null && previewToggle.Checked, "Show reply previews menu toggle starts checked ON");
+
+            // Hide reply previews -> clears old text immediately & persists
+            previewToggle.PerformClick();
+            Application.DoEvents();
+            Check(activeBubble.Visible && (string)BubbleProp(activeBubble, "CurrentPreview") == "",
+                "Hiding reply previews immediately clears old preview text");
+            Check((string)BubbleProp(activeBubble, "DisplayText") == "Claude finished",
+                "Bubble falls back to compact provider-finished text when previews hidden");
+            Size pillSize = (Size)BubbleProp(activeBubble, "CompactSize");
+            Check(pillSize.Height >= 26 && pillSize.Height <= 44,
+                "Bubble shrinks to compact pill when previews hidden (" + pillSize + ")");
+
+            watcher.FireFromBackgroundThread("Gemini", "Should not be stored");
+            Pump(100);
+            Check((string)BubbleProp(activeBubble, "CurrentPreview") == "",
+                "New completions do not show or retain preview text while previews hidden");
+
+            // Turn Agent notifications OFF -> dismisses bubble & persists
+            Run("MenuAt", new Point(4, 4), -1);
+            Application.DoEvents();
+            menuStrip = (ContextMenuStrip)Get("menu");
+            notifyToggle = FindContextMenuItem(menuStrip, "Agent notifications") as ToolStripMenuItem;
             notifyToggle.PerformClick();
             Application.DoEvents();
-            Check(!activeBubble.Visible, "Turning notifications OFF immediately dismisses active bubble");
+            Check(!activeBubble.Visible, "Turning Agent notifications OFF immediately dismisses active bubble");
 
-            watcher.FireFromBackgroundThread();
+            watcher.FireFromBackgroundThread("Codex", "Muted completion");
             Pump(120);
             Check(!activeBubble.Visible, "Completion does not show bubble when notifications are OFF");
 
@@ -2942,52 +3108,100 @@ class Test {
             RunAny("ToggleChat");
             Application.DoEvents();
             int refreshWhileMuted = monitor.RefreshUsageCount;
-            watcher.FireFromBackgroundThread();
+            watcher.FireFromBackgroundThread("Codex", "Muted usage refresh");
             PumpUntil(() => monitor.RefreshUsageCount > refreshWhileMuted, 500);
             Check(monitor.RefreshUsageCount == refreshWhileMuted + 1 && !activeBubble.Visible,
                 "Visible Usage monitor still refreshes when notifications are muted");
             RunAny("ToggleChat");
             Application.DoEvents();
 
-            // Restart Shelf and confirm watcher disposal + notifications OFF persistence
+            // Restart Shelf and confirm watcher disposal + both persisted settings
             f.Close();
             Check(watcher.Disposed && activeBubble.IsDisposed, "Closing Shelf disposes watcher and completion bubble");
-            watcher.Callback();
+            watcher.Callback("Codex", "After dispose");
 
             Open(notifyRoot);
             Check(createdWatchers.Count == 2 && ReferenceEquals(Get("codexWatcher"), createdWatchers[1]),
-                "Restarted Shelf wires fresh Codex completion watcher");
-            FakeCodexCompletionWatcher watcher2 = createdWatchers[1];
-            watcher2.FireFromBackgroundThread();
+                "Restarted Shelf wires fresh Agent completion watcher");
+            FakeAgentCompletionWatcher watcher2 = createdWatchers[1];
+            watcher2.FireFromBackgroundThread("Codex", "Should stay muted");
             Pump(120);
             Form bubbleAfterRestart = GetBubbleForm();
             Check(bubbleAfterRestart == null || !bubbleAfterRestart.Visible,
                 "Notifications OFF preference persists across restart");
 
-            // Toggle notifications back ON and confirm bubble shows again
+            // Verify menu reflects persisted OFF states, then re-enable notifications and check previews stay OFF until re-enabled
             Run("MenuAt", new Point(4, 4), -1);
             Application.DoEvents();
             menuStrip = (ContextMenuStrip)Get("menu");
-            notifyToggle = null;
-            foreach (ToolStripItem mi in menuStrip.Items) {
-                if (mi.Text != null && mi.Text.IndexOf("notifications", StringComparison.OrdinalIgnoreCase) >= 0) {
-                    notifyToggle = mi as ToolStripMenuItem;
-                    break;
-                }
-            }
+            notifyToggle = FindContextMenuItem(menuStrip, "Agent notifications") as ToolStripMenuItem;
+            previewToggle = FindContextMenuItem(menuStrip, "Show reply previews") as ToolStripMenuItem;
             Check(notifyToggle != null && !notifyToggle.Checked, "Context menu reflects persisted notifications OFF state");
+            Check(previewToggle != null && !previewToggle.Checked, "Context menu reflects persisted Show reply previews OFF state");
             notifyToggle.PerformClick();
             Application.DoEvents();
-            watcher2.FireFromBackgroundThread();
+            watcher2.FireFromBackgroundThread("Codex", "Still hidden preview");
             PumpUntil(() => {
                 Form b = GetBubbleForm();
                 return b != null && b.Visible;
             }, 500);
             bubbleAfterRestart = GetBubbleForm();
-            Check(bubbleAfterRestart != null && bubbleAfterRestart.Visible,
-                "Re-enabling notifications via context menu restores completion bubble");
+            Check(bubbleAfterRestart != null && bubbleAfterRestart.Visible &&
+                  (string)BubbleProp(bubbleAfterRestart, "CurrentPreview") == "",
+                "Re-enabling notifications preserves persisted Show reply previews OFF state");
+
+            // Re-enable Show reply previews -> old text remains cleared; new preview shows
+            Run("MenuAt", new Point(4, 4), -1);
+            Application.DoEvents();
+            menuStrip = (ContextMenuStrip)Get("menu");
+            previewToggle = FindContextMenuItem(menuStrip, "Show reply previews") as ToolStripMenuItem;
+            previewToggle.PerformClick();
+            Application.DoEvents();
+            Check((string)BubbleProp(bubbleAfterRestart, "CurrentPreview") == "",
+                "Re-enabling Show reply previews does not resurrect previously cleared preview text");
+            watcher2.FireFromBackgroundThread("Gemini", "Fresh visible preview");
+            PumpUntil(() => (string)BubbleProp(bubbleAfterRestart, "CurrentPreview") == "Fresh visible preview", 2500);
+            Check((string)BubbleProp(bubbleAfterRestart, "CurrentPreview") == "Fresh visible preview",
+                "Re-enabling Show reply previews shows subsequent reply previews");
+            f.Close();
+
+            // 6) Legacy notifications.txt preservation ("false" and "0" without notification-previews.txt)
+            string legacyRoot = Path.GetFullPath(@"work\notifylegacy" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(legacyRoot);
+            File.WriteAllText(Path.Combine(legacyRoot, "notifications.txt"), "false");
+            Open(legacyRoot);
+            Run("MenuAt", new Point(4, 4), -1);
+            Application.DoEvents();
+            menuStrip = (ContextMenuStrip)Get("menu");
+            notifyToggle = FindContextMenuItem(menuStrip, "Agent notifications") as ToolStripMenuItem;
+            previewToggle = FindContextMenuItem(menuStrip, "Show reply previews") as ToolStripMenuItem;
+            Check(notifyToggle != null && !notifyToggle.Checked && previewToggle != null && previewToggle.Checked,
+                "Legacy notifications.txt='false' keeps notifications OFF and Show reply previews default ON");
+            menuStrip.Close();
+            f.Close();
+
+            // 7) Legacy codexWatcherFactory fake seam still works when agentWatcherFactory is null
+            agentFactoryField.SetValue(null, null);
+            var legacyWatchers = new List<FakeCodexCompletionWatcher>();
+            legacyFactoryField.SetValue(null, (Func<Action, IDisposable>)(cb => {
+                var w = new FakeCodexCompletionWatcher(cb);
+                legacyWatchers.Add(w);
+                return w;
+            }));
+            string seamRoot = Path.GetFullPath(@"work\notifyseam" + Guid.NewGuid().ToString("N"));
+            Open(seamRoot);
+            Check(legacyWatchers.Count == 1, "Legacy codexWatcherFactory fake seam preserved");
+            legacyWatchers[0].FireFromBackgroundThread();
+            PumpUntil(() => {
+                Form b = GetBubbleForm();
+                return b != null && b.Visible;
+            }, 500);
+            Form seamBubble = GetBubbleForm();
+            Check(seamBubble != null && seamBubble.Visible && (string)BubbleProp(seamBubble, "DisplayText") == "Codex finished",
+                "Legacy codexWatcherFactory triggers Codex finished bubble");
         } finally {
-            watcherFactoryField.SetValue(null, null);
+            agentFactoryField.SetValue(null, null);
+            legacyFactoryField.SetValue(null, null);
             if (f != null && !f.IsDisposed) f.Close();
         }
     }

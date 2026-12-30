@@ -71,18 +71,31 @@ class CodexCompletionWatcherTest
 
     static void TestNullCallbackRejected()
     {
-        bool threw = false;
+        bool threwAction = false;
         try
         {
-            using (new CodexCompletionWatcher(null))
+            using (new CodexCompletionWatcher((Action)null))
             {
             }
         }
         catch (ArgumentNullException)
         {
-            threw = true;
+            threwAction = true;
         }
-        Assert(threw, "Expected ArgumentNullException for null callback");
+        Assert(threwAction, "Expected ArgumentNullException for null Action callback");
+
+        bool threwPreview = false;
+        try
+        {
+            using (new CodexCompletionWatcher((Action<string, string>)null))
+            {
+            }
+        }
+        catch (ArgumentNullException)
+        {
+            threwPreview = true;
+        }
+        Assert(threwPreview, "Expected ArgumentNullException for null Action<string, string> callback");
     }
 
     static void TestNoOldEventReplayAndPublicCodexHomeEnv()
@@ -109,7 +122,7 @@ class CodexCompletionWatcherTest
             ManualResetEventSlim firstHit = new ManualResetEventSlim(false);
 
             Stopwatch ctorSw = Stopwatch.StartNew();
-            using (CodexCompletionWatcher watcher = new CodexCompletionWatcher(delegate
+            using (CodexCompletionWatcher watcher = new CodexCompletionWatcher(delegate()
             {
                 callbackThreadId = Thread.CurrentThread.ManagedThreadId;
                 callbackIsBackground = Thread.CurrentThread.IsBackground;
@@ -144,7 +157,7 @@ class CodexCompletionWatcherTest
         try
         {
             int count = 0;
-            using (CodexCompletionWatcher watcher = new CodexCompletionWatcher(delegate
+            using (CodexCompletionWatcher watcher = new CodexCompletionWatcher(delegate()
             {
                 Interlocked.Increment(ref count);
             }, home))
@@ -196,7 +209,7 @@ class CodexCompletionWatcherTest
             string file = Path.Combine(day, "rollout-split.jsonl");
 
             int count = 0;
-            using (CodexCompletionWatcher watcher = new CodexCompletionWatcher(delegate
+            using (CodexCompletionWatcher watcher = new CodexCompletionWatcher(delegate()
             {
                 Interlocked.Increment(ref count);
             }, home))
@@ -265,7 +278,7 @@ class CodexCompletionWatcherTest
             string file = Path.Combine(day, "rollout-filters.jsonl");
 
             int count = 0;
-            using (CodexCompletionWatcher watcher = new CodexCompletionWatcher(delegate
+            using (CodexCompletionWatcher watcher = new CodexCompletionWatcher(delegate()
             {
                 Interlocked.Increment(ref count);
             }, home))
@@ -324,7 +337,7 @@ class CodexCompletionWatcherTest
             string file = Path.Combine(day, "rollout-dedup.jsonl");
 
             int count = 0;
-            using (CodexCompletionWatcher watcher = new CodexCompletionWatcher(delegate
+            using (CodexCompletionWatcher watcher = new CodexCompletionWatcher(delegate()
             {
                 Interlocked.Increment(ref count);
             }, home))
@@ -366,7 +379,7 @@ class CodexCompletionWatcherTest
             int expectedTotal = sessionCount * completionsPerSession;
 
             int count = 0;
-            using (CodexCompletionWatcher watcher = new CodexCompletionWatcher(delegate
+            using (CodexCompletionWatcher watcher = new CodexCompletionWatcher(delegate()
             {
                 Interlocked.Increment(ref count);
             }, home))
@@ -417,7 +430,7 @@ class CodexCompletionWatcherTest
             int count = 0;
             ManualResetEventSlim disposedInsideCallback = new ManualResetEventSlim(false);
 
-            watcher = new CodexCompletionWatcher(delegate
+            watcher = new CodexCompletionWatcher(delegate()
             {
                 Interlocked.Increment(ref count);
                 watcher.Dispose();
@@ -477,8 +490,241 @@ class CodexCompletionWatcherTest
         TestFileTruncationAndRewrite();
         Console.WriteLine("PASS: TestFileTruncationAndRewrite");
 
+        TestPreviewOverloadCleanTextAndNoReplay();
+        Console.WriteLine("PASS: TestPreviewOverloadCleanTextAndNoReplay");
+
+        TestPreviewOverloadBoundedLengthAndSplitUtf8();
+        Console.WriteLine("PASS: TestPreviewOverloadBoundedLengthAndSplitUtf8");
+
+        TestPreviewOverloadAvoidsSecretsAndNonCompletionMessages();
+        Console.WriteLine("PASS: TestPreviewOverloadAvoidsSecretsAndNonCompletionMessages");
+
         Console.WriteLine("ALL CODEX COMPLETION WATCHER TESTS PASSED");
         return 0;
+    }
+
+    static void TestPreviewOverloadCleanTextAndNoReplay()
+    {
+        string home = CreateTempCodexHome();
+        string prevCodexHome = Environment.GetEnvironmentVariable("CODEX_HOME");
+        try
+        {
+            string day = EnsureDayDir(home, "2026", "12", "30");
+            string file = Path.Combine(day, "rollout-preview-clean.jsonl");
+
+            AppendLine(file, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"last_agent_message\":\"Old pre-existing completion\"}}");
+            Environment.SetEnvironmentVariable("CODEX_HOME", home);
+
+            object gate = new object();
+            List<KeyValuePair<string, string>> received = new List<KeyValuePair<string, string>>();
+
+            using (CodexCompletionWatcher watcher = new CodexCompletionWatcher(delegate(string source, string preview)
+            {
+                lock (gate)
+                {
+                    received.Add(new KeyValuePair<string, string>(source, preview));
+                }
+            }))
+            {
+                Thread.Sleep(250);
+                lock (gate)
+                {
+                    Assert(received.Count == 0, "Preview overload must not replay pre-existing task_complete lines");
+                }
+
+                // 1. Markdown, ANSI escapes, links, code fences, reversed key order
+                string markdownMsg = "\\u001b[32m## Summary\\u001b[0m\\n- Fixed `CodexCompletionWatcher.cs`\\n- Updated [tests](file:///C:/repo/test.cs) with **clean** *preview*\\n```csharp\\nvar x = 1;\\n```";
+                AppendLine(file, "{\"payload\":{\"last_agent_message\":\"" + markdownMsg + "\",\"type\":\"task_complete\"},\"type\":\"event_msg\"}");
+
+                // 2. Missing last_agent_message -> ("Codex", "")
+                AppendLine(file, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}");
+
+                // 3. Explicit null last_agent_message -> ("Codex", "")
+                AppendLine(file, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"last_agent_message\":null}}");
+
+                // 4. Non-secret quoted status/error words remain intact
+                AppendLine(file, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"last_agent_message\":\"Reported \\\"status\\\":\\\"failed\\\" and \\\"error\\\":\\\"timeout\\\" in summary.\",\"error\":null,\"canceled\":false}}");
+
+                Assert(WaitUntil(delegate
+                {
+                    lock (gate) { return received.Count == 4; }
+                }, 4000), "Expected 4 preview callbacks");
+
+                Thread.Sleep(150);
+                lock (gate)
+                {
+                    Assert(received.Count == 4, "Expected exactly 4 preview callbacks, got " + received.Count);
+                    for (int i = 0; i < received.Count; i++)
+                    {
+                        Assert(received[i].Key == "Codex", "Expected source 'Codex', got '" + received[i].Key + "'");
+                        Assert(received[i].Value != null, "Preview must never be null");
+                    }
+
+                    Assert(received[0].Value == "Summary Fixed CodexCompletionWatcher.cs Updated tests with clean preview var x = 1;",
+                        "Unexpected cleaned markdown preview: '" + received[0].Value + "'");
+                    Assert(received[1].Value == "", "Expected empty preview when last_agent_message is absent, got '" + received[1].Value + "'");
+                    Assert(received[2].Value == "", "Expected empty preview when last_agent_message is null, got '" + received[2].Value + "'");
+                    Assert(received[3].Value == "Reported \"status\":\"failed\" and \"error\":\"timeout\" in summary.",
+                        "Unexpected preview for quoted status/error text: '" + received[3].Value + "'");
+                }
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("CODEX_HOME", prevCodexHome);
+            DeleteDir(home);
+        }
+    }
+
+    static void TestPreviewOverloadBoundedLengthAndSplitUtf8()
+    {
+        string home = CreateTempCodexHome();
+        try
+        {
+            string day = EnsureDayDir(home, "2026", "12", "30");
+            string file = Path.Combine(day, "rollout-preview-split.jsonl");
+
+            object gate = new object();
+            List<string> previews = new List<string>();
+
+            using (CodexCompletionWatcher watcher = new CodexCompletionWatcher(delegate(string source, string preview)
+            {
+                Assert(source == "Codex", "Expected source 'Codex'");
+                lock (gate)
+                {
+                    previews.Add(preview);
+                }
+            }, home))
+            {
+                // Split write right in the middle of a multi-byte UTF-8 sequence (\xE2\x80\x94 = em-dash) and \u2026
+                using (FileStream fs = new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    byte[] part1 = Utf8NoBom.GetBytes("{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"last_agent_message\":\"Done ");
+                    byte[] emDash = new byte[] { 0xE2, 0x80 };
+                    fs.Write(part1, 0, part1.Length);
+                    fs.Write(emDash, 0, emDash.Length);
+                    fs.Flush();
+                    Thread.Sleep(150);
+
+                    byte[] part2Tail = Utf8NoBom.GetBytes(" shipped\\u0020fix\"}}\n");
+                    fs.WriteByte(0x94);
+                    fs.Write(part2Tail, 0, part2Tail.Length);
+                    fs.Flush();
+                }
+
+                // Very long message (> 50 KB) should remain bounded and truncate cleanly to <= 140 chars
+                string hugeTail = new string('x', 50000);
+                string longMsg = "Implemented streaming preview extraction across partial UTF-8 writes and sanitized secrets while keeping bounded memory reads for every rollout file in the watcher. " + hugeTail;
+                AppendLine(file, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"last_agent_message\":\"" + longMsg + "\"}}");
+
+                Assert(WaitUntil(delegate
+                {
+                    lock (gate) { return previews.Count == 2; }
+                }, 4000), "Expected 2 split/long preview callbacks");
+
+                lock (gate)
+                {
+                    Assert(previews[0] == "Done \u2014 shipped fix",
+                        "Unexpected split UTF-8 preview: '" + previews[0] + "'");
+                    Assert(previews[1].Length <= 140 && previews[1].Length >= 100,
+                        "Long preview must be bounded ~140 chars, got length " + previews[1].Length);
+                    Assert(previews[1].EndsWith("..."),
+                        "Truncated preview must end with '...', got '" + previews[1] + "'");
+                    Assert(previews[1].StartsWith("Implemented streaming preview extraction"),
+                        "Truncated preview lost prefix: '" + previews[1] + "'");
+                }
+            }
+        }
+        finally
+        {
+            DeleteDir(home);
+        }
+    }
+
+    static void TestPreviewOverloadAvoidsSecretsAndNonCompletionMessages()
+    {
+        string home = CreateTempCodexHome();
+        try
+        {
+            string day = EnsureDayDir(home, "2026", "12", "30");
+            string file = Path.Combine(day, "rollout-preview-secrets.jsonl");
+
+            object gate = new object();
+            List<string> previews = new List<string>();
+
+            using (CodexCompletionWatcher watcher = new CodexCompletionWatcher(delegate(string source, string preview)
+            {
+                Assert(source == "Codex", "Expected source 'Codex'");
+                lock (gate)
+                {
+                    previews.Add(preview);
+                }
+            }, home))
+            {
+                // User messages and tool outputs (including one containing a secret and last_agent_message) must NEVER trigger or leak
+                AppendLine(file, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"USER_SECRET_TOKEN=sk-proj-usersecret123456\"}}");
+                AppendLine(file, "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"shell\",\"arguments\":\"{\\\"cmd\\\":\\\"echo TOOL_SECRET\\\"}\"}}");
+                AppendLine(file, "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"output\":\"TOOL_OUTPUT_SECRET\",\"last_agent_message\":\"SHOULD_NOT_LEAK\"}}");
+                AppendLine(file, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"INTERMEDIATE_AGENT_MESSAGE\"}}");
+
+                // Failed task_complete with last_agent_message (both key orders) and non-task_complete with last_agent_message must NOT fire
+                AppendLine(file, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"status\":\"failed\",\"last_agent_message\":\"Failed turn\"}}");
+                AppendLine(file, "{\"type\":\"event_msg\",\"payload\":{\"last_agent_message\":\"Failed turn reversed\",\"type\":\"task_complete\",\"status\":\"failed\"}}");
+                AppendLine(file, "{\"type\":\"event_msg\",\"payload\":{\"last_agent_message\":\"SHOULD_NOT_EMIT_NON_TASK_COMPLETE\",\"type\":\"task_started\"}}");
+
+                // Real task_complete with embedded secrets (including past char 125 so truncation cannot cut off prefix detection)
+                string paddedSafe = "Updated config and rotated credentials safely without exposing tokens in logs or previews after verification completed. ";
+                string nearBoundarySecret = "sk-proj-AbCdEf1234567890GhIjKlMnOpQrStUvWxYz";
+                AppendLine(file, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"last_agent_message\":\"" + paddedSafe + nearBoundarySecret + "\"}}");
+
+                // Real task_complete with multiple secret formats
+                AppendLine(file, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"last_agent_message\":\"Checked ghp_1234567890abcdefghij and AKIAIOSFODNN7EXAMPLE and Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig and https://alice:hunter2@host/cb?token=secret999 and api_key=mysecretval123 done.\"}}");
+
+                // Real task_complete whose entire body is a secret -> empty preview
+                AppendLine(file, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"last_agent_message\":\"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\"}}");
+
+                // Normal completion after all noisy/secret events
+                AppendLine(file, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"last_agent_message\":\"All checks passed; token: none required.\"}}");
+
+                Assert(WaitUntil(delegate
+                {
+                    lock (gate) { return previews.Count == 4; }
+                }, 4000), "Expected 4 callbacks for real task_complete lines");
+
+                Thread.Sleep(200);
+                lock (gate)
+                {
+                    Assert(previews.Count == 4, "Expected exactly 4 callbacks, got " + previews.Count);
+
+                    for (int i = 0; i < previews.Count; i++)
+                    {
+                        string p = previews[i];
+                        Assert(!p.Contains("USER_SECRET"), "Leaked user message: " + p);
+                        Assert(!p.Contains("TOOL_SECRET") && !p.Contains("TOOL_OUTPUT_SECRET") && !p.Contains("SHOULD_NOT_LEAK"), "Leaked tool output: " + p);
+                        Assert(!p.Contains("INTERMEDIATE_AGENT_MESSAGE"), "Leaked non-completion agent message: " + p);
+                        Assert(!p.Contains("Failed turn") && !p.Contains("SHOULD_NOT_EMIT_NON_TASK_COMPLETE"), "Leaked failed/non-task_complete message: " + p);
+                        Assert(!p.Contains("sk-proj-"), "Leaked sk-proj secret: " + p);
+                        Assert(!p.Contains("AbCdEf"), "Leaked partial boundary secret: " + p);
+                        Assert(!p.Contains("ghp_"), "Leaked ghp_ secret: " + p);
+                        Assert(!p.Contains("AKIAIOSFODNN7EXAMPLE"), "Leaked AWS key: " + p);
+                        Assert(!p.Contains("eyJhbGci"), "Leaked JWT: " + p);
+                        Assert(!p.Contains("hunter2"), "Leaked URL password: " + p);
+                        Assert(!p.Contains("secret999"), "Leaked URL query token: " + p);
+                        Assert(!p.Contains("mysecretval123"), "Leaked key=value secret: " + p);
+                        Assert(!p.Contains("BEGIN PRIVATE KEY") && !p.Contains("MIIEvQIB"), "Leaked PEM key: " + p);
+                    }
+
+                    Assert(previews[0].Length <= 140, "Boundary secret preview exceeded 140 chars");
+                    Assert(previews[1].StartsWith("Checked [redacted]"), "Expected redacted secret markers in preview 1, got: " + previews[1]);
+                    Assert(previews[2] == "", "Expected empty preview for pure PEM secret, got: " + previews[2]);
+                    Assert(previews[3] == "All checks passed; token: none required.", "Unexpected false redaction in preview 3: " + previews[3]);
+                }
+            }
+        }
+        finally
+        {
+            DeleteDir(home);
+        }
     }
 
     static void TestPreExistingOpenHandleAppendWithoutClose()
@@ -496,7 +742,7 @@ class CodexCompletionWatcherTest
                 fs.Flush(false);
 
                 int count = 0;
-                using (CodexCompletionWatcher watcher = new CodexCompletionWatcher(delegate
+                using (CodexCompletionWatcher watcher = new CodexCompletionWatcher(delegate()
                 {
                     Interlocked.Increment(ref count);
                 }, home))
@@ -528,7 +774,7 @@ class CodexCompletionWatcherTest
             string file = Path.Combine(day, "rollout-truncate.jsonl");
 
             int count = 0;
-            using (CodexCompletionWatcher watcher = new CodexCompletionWatcher(delegate
+            using (CodexCompletionWatcher watcher = new CodexCompletionWatcher(delegate()
             {
                 Interlocked.Increment(ref count);
             }, home))
@@ -557,7 +803,7 @@ class CodexCompletionWatcherTest
             string file = Path.Combine(day, "rollout-openhandle.jsonl");
 
             int count = 0;
-            using (CodexCompletionWatcher watcher = new CodexCompletionWatcher(delegate
+            using (CodexCompletionWatcher watcher = new CodexCompletionWatcher(delegate()
             {
                 Interlocked.Increment(ref count);
             }, home))

@@ -10,6 +10,14 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
+internal sealed class MiniAccount
+{
+    public string Id;
+    public string Name;
+    public string Provider;
+    public string Usage;
+}
+
 internal static class MiniQuota
 {
     internal const string StateConnected = "connected";
@@ -19,12 +27,27 @@ internal static class MiniQuota
     internal const string StateUnknown = "unknown";
 
     const string UnavailableText = "Usage unavailable";
+    const string T3UsageLimitsArgs = "usage limits";
     const string CodexInstallDocsUrl = "https://developers.openai.com/codex/cli";
     const string AntigravityInstallDocsUrl = "https://antigravity.google/docs/getting-started/?tab=cli";
     const int ProcessTimeoutMs = 8000;
     const int GracefulExitWaitMs = 350;
     const int MaxStdoutChars = 262144;
     static readonly DateTime UnixEpochUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+    static readonly Dictionary<string, string> DriverProviderMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+    {
+        { "codex", "Codex" },
+        { "openai-codex", "Codex" },
+        { "antigravity", "Antigravity" },
+        { "agy", "Antigravity" },
+        { "claude", "Claude" },
+        { "claude-code", "Claude" },
+        { "claude_code", "Claude" },
+        { "anthropic", "Claude" },
+        { "gemini", "Gemini" },
+        { "gemini-cli", "Gemini" },
+        { "gemini_cli", "Gemini" }
+    };
 
     internal static bool SkipDefaultInstallPathsForTest = false;
     internal static Func<ProcessStartInfo, CancellationToken, Task<CommandResult>> RunProcessOverride = null;
@@ -107,6 +130,35 @@ internal static class MiniQuota
             return AntigravitySpec;
         }
         return null;
+    }
+
+    public static async Task<MiniAccount[]> ListAccountsAsync(CancellationToken token)
+    {
+        if (token.IsCancellationRequested)
+        {
+            return new MiniAccount[0];
+        }
+
+        try
+        {
+            ProcessLauncher launcher = ResolveT3Command(T3UsageLimitsArgs);
+            if (launcher == null)
+            {
+                return new MiniAccount[0];
+            }
+
+            CommandResult result = await RunStatusCommandAsync(launcher, token).ConfigureAwait(false);
+            if (result == null || result.FileMissing || result.TimedOut || result.StartFailed || result.ExitCode != 0)
+            {
+                return new MiniAccount[0];
+            }
+
+            return ParseT3AccountsOutput(result.StdOut, DateTime.UtcNow);
+        }
+        catch
+        {
+            return new MiniAccount[0];
+        }
     }
 
     public static async Task<string> ReadAsync(string provider, CancellationToken token)
@@ -482,20 +534,7 @@ internal static class MiniQuota
 
     static string FormatAntigravityOutput(string stdout, DateTime nowUtc)
     {
-        IDictionary<string, object> root = TryParseJsonObject(stdout);
-        if (root == null)
-        {
-            string[] lines = stdout.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-            for (int i = lines.Length - 1; i >= 0; i--)
-            {
-                root = TryParseJsonObject(lines[i]);
-                if (root != null)
-                {
-                    break;
-                }
-            }
-        }
-
+        IDictionary<string, object> root = TryParseJsonRoot(stdout);
         if (root == null)
         {
             return UnavailableText;
@@ -620,19 +659,7 @@ internal static class MiniQuota
 
         string rawLabel = TryGetString(TryGetValue(bucket, "window", "name", "label", "id")) ?? fallbackKey;
         string label = NormalizeWindowLabel(rawLabel);
-
-        string resetText = null;
-        object resetVal = TryGetValue(bucket, "reset_time", "resetTime", "reset_at", "resetsAt");
-        long resetInSecs;
-        DateTime resetUtc;
-        if (TryParseTimestamp(resetVal, out resetUtc))
-        {
-            resetText = FormatCountdown(resetUtc, nowUtc);
-        }
-        else if (TryGetLong(TryGetValue(bucket, "reset_in_seconds", "resetInSeconds"), out resetInSecs) && resetInSecs >= 0)
-        {
-            resetText = FormatCountdown(nowUtc.AddSeconds(resetInSecs), nowUtc);
-        }
+        string resetText = ResolveResetText(bucket, nowUtc);
 
         windows.Add(new QuotaWindow
         {
@@ -642,9 +669,316 @@ internal static class MiniQuota
         });
     }
 
+    static MiniAccount[] ParseT3AccountsOutput(string stdout, DateTime nowUtc)
+    {
+        IDictionary<string, object> root = TryParseJsonRoot(stdout);
+        if (root == null)
+        {
+            return new MiniAccount[0];
+        }
+
+        IList rawAccounts = AsList(TryGetValue(root, "accounts"));
+        if (rawAccounts == null || rawAccounts.Count == 0)
+        {
+            return new MiniAccount[0];
+        }
+
+        List<MiniAccount> accounts = new List<MiniAccount>(rawAccounts.Count);
+        for (int i = 0; i < rawAccounts.Count; i++)
+        {
+            IDictionary<string, object> acct = AsDict(rawAccounts[i]);
+            if (acct == null)
+            {
+                continue;
+            }
+
+            string rawDriver = TryGetString(TryGetValue(acct, "driver", "provider"));
+            string provider = MapDriverToProvider(rawDriver);
+            string rawId = TryGetString(TryGetValue(acct, "id", "accountId"));
+            string id = !string.IsNullOrWhiteSpace(rawId)
+                ? rawId.Trim()
+                : (NormalizeDriverKey(rawDriver) + ":" + i.ToString(CultureInfo.InvariantCulture));
+            string name = PickAccountDisplayName(acct, provider);
+            string usage = FormatT3AccountLimits(AsDict(TryGetValue(acct, "limits")), nowUtc);
+
+            accounts.Add(new MiniAccount
+            {
+                Id = id,
+                Name = name,
+                Provider = provider,
+                Usage = usage
+            });
+        }
+
+        return accounts.ToArray();
+    }
+
+    static string MapDriverToProvider(string driver)
+    {
+        if (string.IsNullOrWhiteSpace(driver))
+        {
+            return "Unknown";
+        }
+
+        string trimmed = driver.Trim();
+        string mapped;
+        if (DriverProviderMap.TryGetValue(trimmed, out mapped))
+        {
+            return mapped;
+        }
+
+        string hyphenated = trimmed.Replace('_', '-');
+        if (DriverProviderMap.TryGetValue(hyphenated, out mapped))
+        {
+            return mapped;
+        }
+
+        if (trimmed.Length == 1)
+        {
+            return trimmed.ToUpperInvariant();
+        }
+        return char.ToUpperInvariant(trimmed[0]) + trimmed.Substring(1);
+    }
+
+    static string NormalizeDriverKey(string driver)
+    {
+        if (string.IsNullOrWhiteSpace(driver))
+        {
+            return "account";
+        }
+        return driver.Trim().ToLowerInvariant();
+    }
+
+    static string PickAccountDisplayName(IDictionary<string, object> acct, string provider)
+    {
+        string email = TryGetString(TryGetValue(acct, "email"));
+        string displayName = TryGetString(TryGetValue(acct, "displayName", "display_name", "name"));
+        if (!string.IsNullOrWhiteSpace(displayName) && !LooksLikeEmail(displayName, email))
+        {
+            return displayName.Trim();
+        }
+
+        string sourceLabel = TryGetString(TryGetValue(acct, "sourceLabel", "source_label"));
+        if (!string.IsNullOrWhiteSpace(sourceLabel) && !LooksLikeEmail(sourceLabel, email))
+        {
+            return sourceLabel.Trim();
+        }
+
+        return !string.IsNullOrWhiteSpace(provider) ? provider : "Account";
+    }
+
+    static bool LooksLikeEmail(string value, string emailField)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+
+        string trimmed = value.Trim();
+        if (!string.IsNullOrWhiteSpace(emailField) &&
+            string.Equals(trimmed, emailField.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        int at = trimmed.IndexOf('@');
+        if (at <= 0 || trimmed.IndexOf(' ') >= 0 || at != trimmed.LastIndexOf('@'))
+        {
+            return false;
+        }
+
+        int dot = trimmed.IndexOf('.', at + 1);
+        return dot > at + 1 && dot < trimmed.Length - 1;
+    }
+
+    static string FormatT3AccountLimits(IDictionary<string, object> limits, DateTime nowUtc)
+    {
+        if (limits == null)
+        {
+            return UnavailableText;
+        }
+
+        List<QuotaWindow> windows = new List<QuotaWindow>();
+        IList rawWindows = AsList(TryGetValue(limits, "windows"));
+        if (rawWindows != null)
+        {
+            for (int i = 0; i < rawWindows.Count; i++)
+            {
+                AddT3Window(windows, AsDict(rawWindows[i]), nowUtc);
+            }
+        }
+
+        if (windows.Count > 0)
+        {
+            return JoinWindows(windows);
+        }
+
+        if (IsUnlimitedLimits(limits))
+        {
+            return "Unlimited";
+        }
+
+        return UnavailableText;
+    }
+
+    static bool IsUnlimitedLimits(IDictionary<string, object> limits)
+    {
+        bool unlimited;
+        if (TryGetBool(TryGetValue(limits, "unlimited"), out unlimited) && unlimited)
+        {
+            return true;
+        }
+
+        IDictionary<string, object> credits = AsDict(TryGetValue(limits, "credits"));
+        if (credits != null && TryGetBool(TryGetValue(credits, "unlimited"), out unlimited) && unlimited)
+        {
+            return true;
+        }
+
+        IDictionary<string, object> resetCredits = AsDict(TryGetValue(limits, "resetCredits", "reset_credits"));
+        if (resetCredits != null && TryGetBool(TryGetValue(resetCredits, "unlimited"), out unlimited) && unlimited)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    static void AddT3Window(List<QuotaWindow> windows, IDictionary<string, object> rawWindow, DateTime nowUtc)
+    {
+        if (rawWindow == null)
+        {
+            return;
+        }
+
+        bool disabled;
+        if (TryGetBool(TryGetValue(rawWindow, "disabled"), out disabled) && disabled)
+        {
+            return;
+        }
+
+        double remainingPercent;
+        double remainingFraction;
+        double usedPercent;
+        if (TryGetDouble(TryGetValue(rawWindow, "remainingPercent", "remaining_percent", "remaining_percentage"), out remainingPercent))
+        {
+        }
+        else if (TryGetDouble(TryGetValue(rawWindow, "remainingFraction", "remaining_fraction"), out remainingFraction))
+        {
+            remainingPercent = remainingFraction * 100.0;
+        }
+        else if (TryGetDouble(TryGetValue(rawWindow, "usedPercent", "used_percent"), out usedPercent))
+        {
+            remainingPercent = 100.0 - usedPercent;
+        }
+        else
+        {
+            return;
+        }
+
+        if (double.IsNaN(remainingPercent) || double.IsInfinity(remainingPercent))
+        {
+            return;
+        }
+
+        windows.Add(new QuotaWindow
+        {
+            Label = ResolveT3WindowLabel(rawWindow),
+            RemainingPercent = ClampPercent(remainingPercent),
+            ResetText = ResolveResetText(rawWindow, nowUtc)
+        });
+    }
+
+    static string ResolveT3WindowLabel(IDictionary<string, object> rawWindow)
+    {
+        string rawLabel = TryGetString(TryGetValue(rawWindow, "label", "name", "window"));
+        string kind = TryGetString(TryGetValue(rawWindow, "kind"));
+        string winId = TryGetString(TryGetValue(rawWindow, "id"));
+        long durationMins;
+        bool hasDuration = TryGetLong(TryGetValue(rawWindow, "windowDurationMins", "window_duration_mins"), out durationMins) && durationMins > 0;
+
+        if (string.Equals(rawLabel, "Session", StringComparison.OrdinalIgnoreCase) ||
+            (string.IsNullOrWhiteSpace(rawLabel) && string.Equals(kind, "session", StringComparison.OrdinalIgnoreCase)))
+        {
+            return hasDuration ? FormatDurationLabel(durationMins, "Session") : "Session";
+        }
+
+        if (string.Equals(rawLabel, "Weekly", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(rawLabel, "Week", StringComparison.OrdinalIgnoreCase) ||
+            (string.IsNullOrWhiteSpace(rawLabel) && string.Equals(kind, "weekly", StringComparison.OrdinalIgnoreCase)))
+        {
+            return FormatDurationLabel(hasDuration ? durationMins : 10080, "week");
+        }
+
+        if (!string.IsNullOrWhiteSpace(rawLabel))
+        {
+            return SanitizeWireLabel(NormalizeWindowLabel(rawLabel));
+        }
+        if (hasDuration)
+        {
+            return FormatDurationLabel(durationMins, string.Empty);
+        }
+        if (!string.IsNullOrWhiteSpace(kind))
+        {
+            return SanitizeWireLabel(NormalizeWindowLabel(kind));
+        }
+        if (!string.IsNullOrWhiteSpace(winId))
+        {
+            return SanitizeWireLabel(NormalizeWindowLabel(winId));
+        }
+        return string.Empty;
+    }
+
+    static string SanitizeWireLabel(string label)
+    {
+        if (string.IsNullOrWhiteSpace(label))
+        {
+            return string.Empty;
+        }
+
+        StringBuilder sb = new StringBuilder(label.Length);
+        bool prevSpace = false;
+        for (int i = 0; i < label.Length; i++)
+        {
+            char c = label[i];
+            if (c == '|' || c == ':' || c == ',' || c == '%' || c == '(' || c == ')' || char.IsControl(c) || char.IsWhiteSpace(c))
+            {
+                if (sb.Length > 0 && !prevSpace)
+                {
+                    sb.Append(' ');
+                    prevSpace = true;
+                }
+            }
+            else
+            {
+                sb.Append(c);
+                prevSpace = false;
+            }
+        }
+        return sb.ToString().Trim();
+    }
+
+    static string ResolveResetText(IDictionary<string, object> obj, DateTime nowUtc)
+    {
+        object resetVal = TryGetValue(obj, "resetsAt", "resetAt", "reset_at", "resetTime", "reset_time");
+        DateTime resetUtc;
+        if (TryParseTimestamp(resetVal, out resetUtc))
+        {
+            return FormatCountdown(resetUtc, nowUtc);
+        }
+
+        long resetInSecs;
+        if (TryGetLong(TryGetValue(obj, "resetInSeconds", "reset_in_seconds"), out resetInSecs) && resetInSecs >= 0)
+        {
+            return FormatCountdown(nowUtc.AddSeconds(resetInSecs), nowUtc);
+        }
+
+        return null;
+    }
+
     static string JoinWindows(List<QuotaWindow> windows)
     {
-        int count = Math.Min(windows.Count, 3);
+        int count = Math.Min(windows.Count, 4);
         string[] parts = new string[count];
         for (int i = 0; i < count; i++)
         {
@@ -890,9 +1224,70 @@ internal static class MiniQuota
         return null;
     }
 
+    static ProcessLauncher ResolveT3Command(string arguments)
+    {
+        string envPath = Environment.GetEnvironmentVariable("T3CODE_CLI_PATH");
+        if (!string.IsNullOrWhiteSpace(envPath))
+        {
+            string candidate = envPath.Trim().Trim('"');
+            if (IsSafeExistingCommandPath(candidate, true))
+            {
+                return BuildDirectOrCmdLauncher(candidate, arguments, false);
+            }
+        }
+
+        if (!SkipDefaultInstallPathsForTest)
+        {
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (string.IsNullOrWhiteSpace(userProfile))
+            {
+                userProfile = Environment.GetEnvironmentVariable("USERPROFILE");
+            }
+            if (!string.IsNullOrWhiteSpace(userProfile))
+            {
+                string defaultCmd = Path.Combine(userProfile, ".t3", "bin", "t3.cmd");
+                if (IsSafeExistingCommandPath(defaultCmd, true))
+                {
+                    return BuildDirectOrCmdLauncher(defaultCmd, arguments, false);
+                }
+            }
+        }
+
+        string onPath = FindFirstOnPath("t3.exe", "t3.cmd");
+        if (onPath != null && IsSafeExistingCommandPath(onPath, true))
+        {
+            return BuildDirectOrCmdLauncher(onPath, arguments, false);
+        }
+
+        return null;
+    }
+
+    static bool IsSafeExistingCommandPath(string path, bool requireRooted)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+        if (path.IndexOf('"') >= 0 || path.IndexOf('%') >= 0 || path.IndexOf('\r') >= 0 || path.IndexOf('\n') >= 0)
+        {
+            return false;
+        }
+        if (path.IndexOfAny(Path.GetInvalidPathChars()) >= 0)
+        {
+            return false;
+        }
+        if (requireRooted && !Path.IsPathRooted(path))
+        {
+            return false;
+        }
+        return File.Exists(path);
+    }
+
     static ProcessLauncher BuildDirectOrCmdLauncher(string resolvedPath, string arguments, bool forShellExecute)
     {
-        if (!forShellExecute && resolvedPath.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase))
+        if (!forShellExecute &&
+            (resolvedPath.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) ||
+             resolvedPath.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)))
         {
             return BuildCmdExeShimLauncher(resolvedPath, arguments);
         }
@@ -1422,13 +1817,43 @@ internal static class MiniQuota
         return false;
     }
 
+    static IDictionary<string, object> TryParseJsonRoot(string text)
+    {
+        IDictionary<string, object> root = TryParseJsonObject(text);
+        if (root != null || string.IsNullOrWhiteSpace(text))
+        {
+            return root;
+        }
+
+        string[] lines = text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        for (int i = lines.Length - 1; i >= 0; i--)
+        {
+            root = TryParseJsonObject(lines[i]);
+            if (root != null)
+            {
+                return root;
+            }
+        }
+        return null;
+    }
+
     static bool TryParseTimestamp(object value, out DateTime utcTime)
     {
         long epoch;
         if (TryGetLong(value, out epoch) && epoch > 0)
         {
-            utcTime = UnixEpochUtc.AddSeconds(epoch);
-            return true;
+            try
+            {
+                utcTime = epoch > 100000000000L
+                    ? UnixEpochUtc.AddMilliseconds(epoch)
+                    : UnixEpochUtc.AddSeconds(epoch);
+                return true;
+            }
+            catch
+            {
+                utcTime = DateTime.MinValue;
+                return false;
+            }
         }
 
         string s = value as string;

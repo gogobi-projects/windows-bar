@@ -2,10 +2,14 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 internal sealed class CodexCompletionWatcher : IDisposable
 {
+    const string ProviderSourceName = "Codex";
+    const int MaxPreviewLength = 140;
+    const int PreviewCaptureChars = 512;
     const int ReadChunkSize = 16384;
     const int MaxBytesPerFileTurn = 262144;
     const int WatcherBufferSize = 65536;
@@ -30,9 +34,28 @@ internal sealed class CodexCompletionWatcher : IDisposable
     static readonly byte[] KeyAborted = Encoding.ASCII.GetBytes("aborted");
     static readonly byte[] KeyFailed = Encoding.ASCII.GetBytes("failed");
     static readonly byte[] KeyReason = Encoding.ASCII.GetBytes("reason");
+    static readonly byte[] KeyLastAgentMessage = Encoding.ASCII.GetBytes("last_agent_message");
 
     static readonly byte[] ValEventMsg = Encoding.ASCII.GetBytes("event_msg");
     static readonly byte[] ValTaskComplete = Encoding.ASCII.GetBytes("task_complete");
+
+    static readonly Regex MarkdownImageRegex = new Regex(@"!\[([^\[\]]*)\]\([^()\r\n]*\)");
+    static readonly Regex MarkdownLinkRegex = new Regex(@"\[([^\[\]]+)\]\([^()\r\n]*\)");
+    static readonly Regex MarkdownItalicRegex = new Regex(@"(?<![A-Za-z0-9])\*([^\s*](?:[^*]*[^\s*])?)\*(?![A-Za-z0-9])");
+    static readonly Regex PemBlockRegex = new Regex(@"-----BEGIN\s+[A-Z0-9 ]+-----.*", RegexOptions.IgnoreCase);
+    static readonly Regex UrlCredsRegex = new Regex(@"://[^/\s:@]+:[^/\s@]+@");
+    static readonly Regex UrlQuerySecretRegex = new Regex(
+        @"([?&](?:token|access_token|refresh_token|id_token|api_key|apikey|secret|password|passwd|pwd|sig|signature|auth|key)=)[^&\s]+",
+        RegexOptions.IgnoreCase);
+    static readonly Regex AuthHeaderRegex = new Regex(
+        @"\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}",
+        RegexOptions.IgnoreCase);
+    static readonly Regex KnownSecretTokenRegex = new Regex(
+        @"\b(?:sk-(?:proj|ant|live|test|svcacct|admin)-[A-Za-z0-9_-]{6,}|sk-[A-Za-z0-9_-]{12,}|(?:pk|rk)_(?:live|test)_[A-Za-z0-9_]{8,}|(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{10,}|xox[abprs]-[A-Za-z0-9-]{10,}|A(?:KIA|SIA)[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{16,}|ya29\.[0-9A-Za-z_-]{12,}|glpat-[0-9A-Za-z_-]{10,}|(?:npm|hf)_[A-Za-z0-9]{10,}|pypi-[A-Za-z0-9_-]{10,}|whsec_[A-Za-z0-9_-]{10,}|SG\.[0-9A-Za-z_-]{10,}(?:\.[0-9A-Za-z_-]+)?|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)?)");
+    static readonly Regex KeyValueSecretRegex = new Regex(
+        @"\b((?:[A-Za-z0-9_]*(?:api_?key|secret(?:_?key)?|access_?token|refresh_?token|auth_?token|client_?secret|private_?key|webhook_?secret|connection_?string|password|passwd|pwd)|token|secret)\s*[:=]\s*)(?:""([^""\r\n]*)""|'([^'\r\n]*)'|([^\s,;\]\)}]+))",
+        RegexOptions.IgnoreCase);
+    static readonly Regex OpaqueTokenRegex = new Regex(@"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{32,}(?![A-Za-z0-9+/=_-])");
 
     static readonly byte[][] FailureStatusValues = new byte[][]
     {
@@ -58,14 +81,16 @@ internal sealed class CodexCompletionWatcher : IDisposable
         Outcome,
         Error,
         CanceledFlag,
-        Reason
+        Reason,
+        LastAgentMessage
     }
 
     enum StringRole
     {
         Skip = 0,
         Key,
-        Value
+        Value,
+        Preview
     }
 
     enum JsonState
@@ -136,6 +161,12 @@ internal sealed class CodexCompletionWatcher : IDisposable
         bool captureActive;
         bool captureOverflow;
 
+        readonly bool capturePreview;
+        readonly char[] previewChars;
+        int previewLen;
+        int utf8CodePoint;
+        int utf8Remaining;
+
         byte[] containers = new byte[32];
         int depth;
 
@@ -148,14 +179,19 @@ internal sealed class CodexCompletionWatcher : IDisposable
             get { return state == JsonState.LineStart && depth == 0 && !malformed; }
         }
 
-        public LineEnvelopeScanner()
+        public LineEnvelopeScanner(bool capturePreview)
         {
+            this.capturePreview = capturePreview;
+            if (capturePreview)
+            {
+                previewChars = new char[PreviewCaptureChars];
+            }
             Reset();
         }
 
         public LineEnvelopeScanner Clone()
         {
-            LineEnvelopeScanner copy = new LineEnvelopeScanner();
+            LineEnvelopeScanner copy = new LineEnvelopeScanner(capturePreview);
             copy.state = state;
             copy.afterStringState = afterStringState;
             copy.stringRole = stringRole;
@@ -170,6 +206,13 @@ internal sealed class CodexCompletionWatcher : IDisposable
             copy.captureLen = captureLen;
             copy.captureActive = captureActive;
             copy.captureOverflow = captureOverflow;
+            if (capturePreview && previewLen > 0)
+            {
+                Array.Copy(previewChars, 0, copy.previewChars, 0, previewLen);
+                copy.previewLen = previewLen;
+            }
+            copy.utf8CodePoint = utf8CodePoint;
+            copy.utf8Remaining = utf8Remaining;
             if (copy.containers.Length < containers.Length)
             {
                 copy.containers = new byte[containers.Length];
@@ -197,10 +240,26 @@ internal sealed class CodexCompletionWatcher : IDisposable
             captureLen = 0;
             captureActive = false;
             captureOverflow = false;
+            if (previewChars != null && previewLen > 0)
+            {
+                Array.Clear(previewChars, 0, previewLen);
+            }
+            previewLen = 0;
+            utf8CodePoint = 0;
+            utf8Remaining = 0;
             depth = 0;
             RootIsEventMsg = false;
             PayloadIsTaskComplete = false;
             HasFailureOrCancel = false;
+        }
+
+        public string BuildCleanPreview()
+        {
+            if (!capturePreview || previewLen <= 0)
+            {
+                return string.Empty;
+            }
+            return CleanPreview(previewChars, previewLen);
         }
 
         public bool FeedByte(byte b)
@@ -298,8 +357,15 @@ internal sealed class CodexCompletionWatcher : IDisposable
                     }
                     if (b == (byte)'"')
                     {
-                        bool shouldCapture = IsTrackedScalarKeyAtCurrentDepth();
-                        BeginString(shouldCapture ? StringRole.Value : StringRole.Skip, shouldCapture, JsonState.AfterValue);
+                        if (capturePreview && depth == 2 && inPayload && currentKey == KeyKind.LastAgentMessage)
+                        {
+                            BeginPreviewString(JsonState.AfterValue);
+                        }
+                        else
+                        {
+                            bool shouldCapture = IsTrackedScalarKeyAtCurrentDepth();
+                            BeginString(shouldCapture ? StringRole.Value : StringRole.Skip, shouldCapture, JsonState.AfterValue);
+                        }
                     }
                     else if (b == (byte)'{')
                     {
@@ -390,7 +456,9 @@ internal sealed class CodexCompletionWatcher : IDisposable
             }
             if (depth == 2 && inPayload)
             {
-                return currentKey != KeyKind.None && currentKey != KeyKind.Payload;
+                return currentKey != KeyKind.None &&
+                       currentKey != KeyKind.Payload &&
+                       currentKey != KeyKind.LastAgentMessage;
             }
             return false;
         }
@@ -413,6 +481,26 @@ internal sealed class CodexCompletionWatcher : IDisposable
             state = JsonState.InString;
         }
 
+        void BeginPreviewString(JsonState nextState)
+        {
+            stringRole = StringRole.Preview;
+            afterStringState = nextState;
+            captureActive = false;
+            captureLen = 0;
+            captureOverflow = false;
+            if (previewChars != null && previewLen > 0)
+            {
+                Array.Clear(previewChars, 0, previewLen);
+            }
+            previewLen = 0;
+            utf8CodePoint = 0;
+            utf8Remaining = 0;
+            escapeNext = false;
+            unicodeRemaining = 0;
+            unicodeAccum = 0;
+            state = JsonState.InString;
+        }
+
         void ConsumeStringByte(byte b)
         {
             if (unicodeRemaining > 0)
@@ -428,7 +516,16 @@ internal sealed class CodexCompletionWatcher : IDisposable
                 unicodeRemaining--;
                 if (unicodeRemaining == 0)
                 {
-                    if (unicodeAccum >= 0x20 && unicodeAccum <= 0x7E)
+                    if (stringRole == StringRole.Preview)
+                    {
+                        utf8Remaining = 0;
+                        if (unicodeAccum >= 0xD800 && unicodeAccum <= 0xDBFF && previewLen + 1 >= PreviewCaptureChars)
+                        {
+                            return;
+                        }
+                        AppendPreviewChar((char)unicodeAccum);
+                    }
+                    else if (unicodeAccum >= 0x20 && unicodeAccum <= 0x7E)
                     {
                         CaptureByte((byte)unicodeAccum);
                     }
@@ -447,6 +544,30 @@ internal sealed class CodexCompletionWatcher : IDisposable
                 {
                     unicodeRemaining = 4;
                     unicodeAccum = 0;
+                }
+                else if (stringRole == StringRole.Preview)
+                {
+                    utf8Remaining = 0;
+                    if (b == (byte)'"' || b == (byte)'\\' || b == (byte)'/')
+                    {
+                        AppendPreviewChar((char)b);
+                    }
+                    else if (b == (byte)'n')
+                    {
+                        AppendPreviewChar('\n');
+                    }
+                    else if (b == (byte)'r')
+                    {
+                        AppendPreviewChar('\r');
+                    }
+                    else if (b == (byte)'t')
+                    {
+                        AppendPreviewChar('\t');
+                    }
+                    else if (b == (byte)'b' || b == (byte)'f')
+                    {
+                        AppendPreviewChar(' ');
+                    }
                 }
                 else if (b == (byte)'"' || b == (byte)'\\' || b == (byte)'/')
                 {
@@ -467,6 +588,7 @@ internal sealed class CodexCompletionWatcher : IDisposable
 
             if (b == (byte)'"')
             {
+                utf8Remaining = 0;
                 FinalizeString();
                 state = afterStringState;
                 return;
@@ -479,7 +601,78 @@ internal sealed class CodexCompletionWatcher : IDisposable
                 return;
             }
 
+            if (stringRole == StringRole.Preview)
+            {
+                if (previewLen < PreviewCaptureChars)
+                {
+                    if (b < 0x80)
+                    {
+                        utf8Remaining = 0;
+                        AppendPreviewChar((char)b);
+                    }
+                    else
+                    {
+                        ConsumePreviewUtf8Byte(b);
+                    }
+                }
+                return;
+            }
+
             CaptureByte(b);
+        }
+
+        void AppendPreviewChar(char c)
+        {
+            if (previewChars != null && previewLen < PreviewCaptureChars)
+            {
+                previewChars[previewLen++] = c;
+            }
+        }
+
+        void ConsumePreviewUtf8Byte(byte b)
+        {
+            if (b >= 0x80 && b <= 0xBF)
+            {
+                if (utf8Remaining > 0)
+                {
+                    utf8CodePoint = (utf8CodePoint << 6) | (b & 0x3F);
+                    utf8Remaining--;
+                    if (utf8Remaining == 0)
+                    {
+                        if (utf8CodePoint <= 0xFFFF)
+                        {
+                            AppendPreviewChar((char)utf8CodePoint);
+                        }
+                        else if (utf8CodePoint <= 0x10FFFF && previewLen + 1 < PreviewCaptureChars)
+                        {
+                            int cp = utf8CodePoint - 0x10000;
+                            AppendPreviewChar((char)(0xD800 + (cp >> 10)));
+                            AppendPreviewChar((char)(0xDC00 + (cp & 0x3FF)));
+                        }
+                    }
+                }
+                return;
+            }
+
+            if (b >= 0xC2 && b <= 0xDF)
+            {
+                utf8Remaining = 1;
+                utf8CodePoint = b & 0x1F;
+            }
+            else if (b >= 0xE0 && b <= 0xEF)
+            {
+                utf8Remaining = 2;
+                utf8CodePoint = b & 0x0F;
+            }
+            else if (b >= 0xF0 && b <= 0xF4)
+            {
+                utf8Remaining = 3;
+                utf8CodePoint = b & 0x07;
+            }
+            else
+            {
+                utf8Remaining = 0;
+            }
         }
 
         void CaptureByte(byte b)
@@ -610,7 +803,11 @@ internal sealed class CodexCompletionWatcher : IDisposable
             {
                 return KeyKind.CanceledFlag;
             }
-            if (depth == 2 && inPayload && EqualsAscii(capture, captureLen, KeyReason)) return KeyKind.Reason;
+            if (depth == 2 && inPayload)
+            {
+                if (EqualsAscii(capture, captureLen, KeyReason)) return KeyKind.Reason;
+                if (EqualsAscii(capture, captureLen, KeyLastAgentMessage)) return KeyKind.LastAgentMessage;
+            }
             return KeyKind.None;
         }
 
@@ -752,6 +949,7 @@ internal sealed class CodexCompletionWatcher : IDisposable
     }
 
     readonly Action completed;
+    readonly Action<string, string> completedWithPreview;
     readonly string codexHome;
     readonly string sessionsDir;
     readonly string sessionsPrefix;
@@ -784,14 +982,25 @@ internal sealed class CodexCompletionWatcher : IDisposable
     {
     }
 
-    internal CodexCompletionWatcher(Action completed, string codexHomeOverride)
+    public CodexCompletionWatcher(Action<string, string> completed)
+        : this(completed, null)
     {
-        if (completed == null)
-        {
-            throw new ArgumentNullException("completed");
-        }
+    }
 
+    internal CodexCompletionWatcher(Action completed, string codexHomeOverride)
+        : this(ValidateCallback(completed), null, codexHomeOverride)
+    {
+    }
+
+    internal CodexCompletionWatcher(Action<string, string> completed, string codexHomeOverride)
+        : this(null, ValidatePreviewCallback(completed), codexHomeOverride)
+    {
+    }
+
+    CodexCompletionWatcher(Action completed, Action<string, string> completedWithPreview, string codexHomeOverride)
+    {
         this.completed = completed;
+        this.completedWithPreview = completedWithPreview;
         codexHome = ResolveCodexHome(codexHomeOverride);
         sessionsDir = Path.GetFullPath(Path.Combine(codexHome, "sessions"))
             .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
@@ -803,6 +1012,24 @@ internal sealed class CodexCompletionWatcher : IDisposable
         workerThread.IsBackground = true;
         workerThread.Name = "CodexCompletionWatcher";
         workerThread.Start();
+    }
+
+    static Action ValidateCallback(Action completed)
+    {
+        if (completed == null)
+        {
+            throw new ArgumentNullException("completed");
+        }
+        return completed;
+    }
+
+    static Action<string, string> ValidatePreviewCallback(Action<string, string> completed)
+    {
+        if (completed == null)
+        {
+            throw new ArgumentNullException("completed");
+        }
+        return completed;
     }
 
     static string ResolveCodexHome(string codexHomeOverride)
@@ -1266,7 +1493,7 @@ internal sealed class CodexCompletionWatcher : IDisposable
     void WorkerLoop()
     {
         byte[] buffer = new byte[ReadChunkSize];
-        LineEnvelopeScanner sharedScanner = new LineEnvelopeScanner();
+        LineEnvelopeScanner sharedScanner = new LineEnvelopeScanner(completedWithPreview != null);
 
         while (!disposed)
         {
@@ -1452,6 +1679,7 @@ internal sealed class CodexCompletionWatcher : IDisposable
         }
 
         int completions = 0;
+        List<string> completionPreviews = null;
         bool hasMoreBytes = false;
         bool transientRetry = false;
 
@@ -1510,7 +1738,18 @@ internal sealed class CodexCompletionWatcher : IDisposable
                                     scanner.PayloadIsTaskComplete &&
                                     !scanner.HasFailureOrCancel)
                                 {
-                                    completions++;
+                                    if (completedWithPreview != null)
+                                    {
+                                        if (completionPreviews == null)
+                                        {
+                                            completionPreviews = new List<string>();
+                                        }
+                                        completionPreviews.Add(scanner.BuildCleanPreview());
+                                    }
+                                    else
+                                    {
+                                        completions++;
+                                    }
                                 }
                                 scanner.Reset();
                                 state.Partial = null;
@@ -1596,7 +1835,8 @@ internal sealed class CodexCompletionWatcher : IDisposable
             SafeWake();
         }
 
-        for (int i = 0; i < completions; i++)
+        int count = completionPreviews != null ? completionPreviews.Count : completions;
+        for (int i = 0; i < count; i++)
         {
             if (disposed)
             {
@@ -1604,12 +1844,374 @@ internal sealed class CodexCompletionWatcher : IDisposable
             }
             try
             {
-                completed();
+                if (completedWithPreview != null)
+                {
+                    completedWithPreview(ProviderSourceName, completionPreviews[i]);
+                }
+                else
+                {
+                    completed();
+                }
             }
             catch
             {
             }
         }
+    }
+
+    static string CleanPreview(char[] chars, int length)
+    {
+        string stripped = StripAnsiAndControls(chars, length);
+        if (stripped.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        string cleaned = CleanMarkdownLines(stripped);
+        if (cleaned.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        string safe = RedactSecrets(cleaned);
+        if (safe.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        return TruncatePreview(safe);
+    }
+
+    static string StripAnsiAndControls(char[] chars, int length)
+    {
+        StringBuilder sb = new StringBuilder(length);
+        int i = 0;
+        while (i < length)
+        {
+            char c = chars[i];
+            if (c == '\x1B')
+            {
+                i++;
+                if (i < length && chars[i] == '[')
+                {
+                    i++;
+                    while (i < length && (chars[i] < '@' || chars[i] > '~'))
+                    {
+                        i++;
+                    }
+                    if (i < length)
+                    {
+                        i++;
+                    }
+                }
+                else if (i < length && chars[i] == ']')
+                {
+                    i++;
+                    while (i < length)
+                    {
+                        if (chars[i] == '\x07')
+                        {
+                            i++;
+                            break;
+                        }
+                        if (chars[i] == '\x1B' && i + 1 < length && chars[i + 1] == '\\')
+                        {
+                            i += 2;
+                            break;
+                        }
+                        i++;
+                    }
+                }
+                else if (i < length && chars[i] >= '@' && chars[i] <= '_')
+                {
+                    i++;
+                }
+                continue;
+            }
+
+            if (c == '\n')
+            {
+                sb.Append('\n');
+            }
+            else if (c == '\r' || c == '\t')
+            {
+                sb.Append(' ');
+            }
+            else if (IsInvisibleOrControlChar(c))
+            {
+                // Skip zero-width, bidi override, replacement, and control chars.
+            }
+            else
+            {
+                sb.Append(c);
+            }
+            i++;
+        }
+        return sb.ToString();
+    }
+
+    static bool IsInvisibleOrControlChar(char c)
+    {
+        if (char.IsControl(c) || c == '\uFFFD' || c == '\uFEFF')
+        {
+            return true;
+        }
+        return (c >= '\u200B' && c <= '\u200F') ||
+               (c >= '\u202A' && c <= '\u202E') ||
+               (c >= '\u2066' && c <= '\u2069');
+    }
+
+    static string CleanMarkdownLines(string input)
+    {
+        string[] lines = input.Split('\n');
+        StringBuilder sb = new StringBuilder(input.Length);
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i].Trim();
+            if (line.Length == 0 || IsFenceDelimiterLine(line))
+            {
+                continue;
+            }
+
+            line = StripMarkdownLinePrefix(line);
+            if (line.Length == 0)
+            {
+                continue;
+            }
+
+            line = MarkdownImageRegex.Replace(line, "$1");
+            line = MarkdownLinkRegex.Replace(line, "$1");
+            line = line.Replace("`", string.Empty)
+                       .Replace("**", string.Empty)
+                       .Replace("~~", string.Empty);
+            line = MarkdownItalicRegex.Replace(line, "$1");
+            line = CollapseWhitespace(line);
+            if (line.Length == 0)
+            {
+                continue;
+            }
+
+            if (sb.Length > 0)
+            {
+                sb.Append(' ');
+            }
+            sb.Append(line);
+        }
+        return sb.ToString();
+    }
+
+    static bool IsFenceDelimiterLine(string line)
+    {
+        if (line.StartsWith("```", StringComparison.Ordinal) || line.StartsWith("~~~", StringComparison.Ordinal))
+        {
+            for (int i = 3; i < line.Length; i++)
+            {
+                if (char.IsWhiteSpace(line[i]) || line[i] == '`' || line[i] == '~')
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    static string StripMarkdownLinePrefix(string line)
+    {
+        int index = 0;
+        while (index < line.Length)
+        {
+            while (index < line.Length && char.IsWhiteSpace(line[index]))
+            {
+                index++;
+            }
+
+            if (index < line.Length && line[index] == '>')
+            {
+                index++;
+                continue;
+            }
+
+            if (index < line.Length && line[index] == '#')
+            {
+                int hashEnd = index;
+                while (hashEnd < line.Length && line[hashEnd] == '#')
+                {
+                    hashEnd++;
+                }
+                if (hashEnd < line.Length && char.IsWhiteSpace(line[hashEnd]))
+                {
+                    index = hashEnd + 1;
+                    continue;
+                }
+            }
+
+            if (index + 1 < line.Length &&
+                (line[index] == '-' || line[index] == '*' || line[index] == '+') &&
+                char.IsWhiteSpace(line[index + 1]))
+            {
+                index += 2;
+                if (index + 4 <= line.Length &&
+                    line[index] == '[' &&
+                    (line[index + 1] == ' ' || line[index + 1] == 'x' || line[index + 1] == 'X') &&
+                    line[index + 2] == ']' &&
+                    char.IsWhiteSpace(line[index + 3]))
+                {
+                    index += 4;
+                }
+                continue;
+            }
+
+            int digitEnd = index;
+            while (digitEnd < line.Length && line[digitEnd] >= '0' && line[digitEnd] <= '9')
+            {
+                digitEnd++;
+            }
+            if (digitEnd > index &&
+                digitEnd + 1 < line.Length &&
+                (line[digitEnd] == '.' || line[digitEnd] == ')') &&
+                char.IsWhiteSpace(line[digitEnd + 1]))
+            {
+                index = digitEnd + 2;
+                continue;
+            }
+
+            break;
+        }
+
+        return index > 0 ? line.Substring(index).Trim() : line;
+    }
+
+    static string RedactSecrets(string text)
+    {
+        string result = PemBlockRegex.Replace(text, "[redacted]");
+        result = UrlCredsRegex.Replace(result, "://[redacted]@");
+        result = UrlQuerySecretRegex.Replace(result, "$1[redacted]");
+        result = AuthHeaderRegex.Replace(result, "[redacted]");
+        result = KnownSecretTokenRegex.Replace(result, "[redacted]");
+        result = KeyValueSecretRegex.Replace(result, EvaluateKeyValueSecret);
+        result = OpaqueTokenRegex.Replace(result, EvaluateOpaqueToken);
+        result = CollapseWhitespace(result);
+        return HasNonRedactedContent(result) ? result : string.Empty;
+    }
+
+    static string EvaluateKeyValueSecret(Match match)
+    {
+        string val = match.Groups[2].Success ? match.Groups[2].Value
+            : (match.Groups[3].Success ? match.Groups[3].Value : match.Groups[4].Value);
+
+        if (string.IsNullOrWhiteSpace(val))
+        {
+            return match.Value;
+        }
+
+        string trimmed = val.Trim();
+        if (string.Equals(trimmed, "[redacted]", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "<redacted>", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "null", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "none", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "false", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "true", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "empty", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "unset", StringComparison.OrdinalIgnoreCase) ||
+            trimmed == "***" ||
+            trimmed == "...")
+        {
+            return match.Value;
+        }
+
+        return match.Groups[1].Value + "[redacted]";
+    }
+
+    static string EvaluateOpaqueToken(Match match)
+    {
+        string token = match.Value;
+        bool hasUpper = false;
+        bool hasLower = false;
+        bool hasDigit = false;
+        bool hasBase64Punct = false;
+
+        for (int i = 0; i < token.Length; i++)
+        {
+            char c = token[i];
+            if (c >= 'A' && c <= 'Z') hasUpper = true;
+            else if (c >= 'a' && c <= 'z') hasLower = true;
+            else if (c >= '0' && c <= '9') hasDigit = true;
+            else if (c == '+' || c == '/' || c == '=') hasBase64Punct = true;
+        }
+
+        bool looksLikeSecret = (hasUpper && hasLower && hasDigit) ||
+                               (hasBase64Punct && hasDigit && (hasUpper || hasLower));
+        return looksLikeSecret ? "[redacted]" : token;
+    }
+
+    static bool HasNonRedactedContent(string text)
+    {
+        string withoutMarker = text.Replace("[redacted]", string.Empty);
+        for (int i = 0; i < withoutMarker.Length; i++)
+        {
+            if (char.IsLetterOrDigit(withoutMarker[i]))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static string CollapseWhitespace(string text)
+    {
+        StringBuilder sb = new StringBuilder(text.Length);
+        bool inSpace = true;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (char.IsWhiteSpace(c))
+            {
+                if (!inSpace)
+                {
+                    sb.Append(' ');
+                    inSpace = true;
+                }
+            }
+            else
+            {
+                sb.Append(c);
+                inSpace = false;
+            }
+        }
+        if (sb.Length > 0 && sb[sb.Length - 1] == ' ')
+        {
+            sb.Length--;
+        }
+        return sb.ToString();
+    }
+
+    static string TruncatePreview(string text)
+    {
+        if (text.Length <= MaxPreviewLength)
+        {
+            return text;
+        }
+
+        int limit = MaxPreviewLength - 3;
+        if (limit > 0 && char.IsHighSurrogate(text[limit - 1]))
+        {
+            limit--;
+        }
+
+        int cut = limit;
+        int lastSpace = text.LastIndexOf(' ', limit);
+        if (lastSpace >= 96)
+        {
+            cut = lastSpace;
+        }
+
+        string prefix = text.Substring(0, cut).TrimEnd(' ', ',', ';', ':', '-', '\u2014');
+        if (prefix.Length == 0)
+        {
+            prefix = text.Substring(0, limit).TrimEnd();
+        }
+        return prefix + "...";
     }
 
     static bool ConsumeBomByte(FileState state, byte b)

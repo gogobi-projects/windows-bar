@@ -18,11 +18,11 @@ To check that icons stay anchored as the panel opens, run `..\perf\reveal.ps1 -E
 
 ## Usage and completion alerts
 
-Click the tab for a brief pulse. Double-click to check remaining quota and reset times. Drag the monitor by its header to place it anywhere on your desktop. File Bank remembers its position and keeps the bar on the screen edge. To bring the monitor back beside the bar, right-click the bar and choose Reset monitor placement. Double-click the bar again to return to files.
+Double-click the tab to expand the usage monitor from the screen edge. Drag the tab to move both together. Double-click again to return to your files.
 
-Select Codex or Antigravity to use your existing local sign-in. If prompted, choose Link account and finish signing in with the provider. File Bank checks for updated usage automatically. Claude and Gemini account quotas are unavailable.
+Choose + to add an account from T3. Use the current account name to switch accounts or remove one from the monitor. Removing an account keeps you signed in. T3 reports cached limits, so availability and update times depend on the provider. Local Codex and Antigravity sign-ins also work without T3.
 
-When a local Codex turn finishes, a small bubble appears beside the bar and fades away without taking focus. Right-click the bar to turn notifications on or off. File Bank watches for new completion events in the local Codex sessions folder. Remote sessions and sessions without local event logs cannot trigger alerts. A finished turn does not guarantee that a build or task succeeded.
+When an agent finishes a turn in local T3 or standalone Codex, File Bank shows the agent icon and a short reply preview beside the tab. Right-click the bar and uncheck Show reply previews to keep only the agent name and icon, or uncheck Agent notifications to mute alerts. File Bank checks the local T3 database and Codex session files for new completions. Remote-only sessions and other standalone apps are outside its coverage. Previews can be visible to anyone viewing your screen. A finished reply does not guarantee that a build or task succeeded.
 
 ## Apple Music
 
