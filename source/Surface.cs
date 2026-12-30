@@ -235,6 +235,7 @@ sealed partial class Shelf
                 g.Clear(Color.Transparent);
                 g.CompositingMode = CompositingMode.SourceOver;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.FillPath(Brushes.Black, railPath);
                 g.SetClip(railPath);
                 DrawShelf(g);
             }

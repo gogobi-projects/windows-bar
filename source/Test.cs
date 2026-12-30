@@ -76,6 +76,223 @@ class Test {
     static object ZoomProp(Form z, string name) { return z.GetType().GetProperty(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public).GetValue(z, null); }
     static void ZoomRun(Form z, string name, params object[] args) { z.GetType().GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public).Invoke(z, args); }
 
+    static Rectangle ScrollTrack() {
+        MethodInfo m = t.GetMethod("ScrollTrackRect", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        Check(m != null, "Shelf.ScrollTrackRect() method exists");
+        return (Rectangle)m.Invoke(f, null);
+    }
+
+    static Rectangle ScrollThumb() {
+        MethodInfo m = t.GetMethod("ScrollThumbRect", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        Check(m != null, "Shelf.ScrollThumbRect() method exists");
+        return (Rectangle)m.Invoke(f, null);
+    }
+
+    static Point RectCenter(Rectangle r) {
+        return new Point(r.X + r.Width / 2, r.Y + r.Height / 2);
+    }
+
+    static int AxisStart(Rectangle r, bool vertical) {
+        return vertical ? r.Top : r.Left;
+    }
+
+    static Point TrackPointAt(Rectangle track, bool vertical, double tPos) {
+        double clamped = Math.Max(0.0, Math.Min(1.0, tPos));
+        if (vertical) {
+            int y = track.Top + (int)Math.Round((track.Height - 1) * clamped);
+            return new Point(track.X + track.Width / 2, Math.Max(track.Top, Math.Min(track.Bottom - 1, y)));
+        }
+        int x = track.Left + (int)Math.Round((track.Width - 1) * clamped);
+        return new Point(Math.Max(track.Left, Math.Min(track.Right - 1, x)), track.Y + track.Height / 2);
+    }
+
+    static Point TrackStartClickPoint(Rectangle track, bool vertical) {
+        if (vertical) {
+            int y = Math.Min(track.Bottom - 1, track.Top + Math.Min(1, Math.Max(0, track.Height / 4)));
+            return new Point(track.X + track.Width / 2, y);
+        }
+        int x = Math.Min(track.Right - 1, track.Left + Math.Min(1, Math.Max(0, track.Width / 4)));
+        return new Point(x, track.Y + track.Height / 2);
+    }
+
+    static Point TrackEndClickPoint(Rectangle track, bool vertical) {
+        if (vertical) {
+            int y = Math.Max(track.Top, track.Bottom - 1 - Math.Min(1, Math.Max(0, track.Height / 4)));
+            return new Point(track.X + track.Width / 2, y);
+        }
+        int x = Math.Max(track.Left, track.Right - 1 - Math.Min(1, Math.Max(0, track.Width / 4)));
+        return new Point(x, track.Y + track.Height / 2);
+    }
+
+    static Point TrackOvershootPoint(Rectangle track, bool vertical, int delta) {
+        if (vertical) {
+            int y = delta < 0 ? track.Top + delta : track.Bottom - 1 + delta;
+            return new Point(track.X + track.Width / 2, y);
+        }
+        int x = delta < 0 ? track.Left + delta : track.Right - 1 + delta;
+        return new Point(x, track.Y + track.Height / 2);
+    }
+
+    static Point PointOutsideTrack(Rectangle track, Rectangle bounds) {
+        Point c = new Point(bounds.Width / 2, bounds.Height / 2);
+        if (!track.Contains(c)) return c;
+        Point shifted = new Point(Math.Max(1, track.Left - 20), Math.Max(1, track.Top - 20));
+        return !track.Contains(shifted) ? shifted : new Point(track.Right + 20, track.Bottom + 20);
+    }
+
+    static void AssertWheelNeverChangesFirst(string label, params Point[] points) {
+        int[] deltas = { -120, -120, 120, -60, -60, 240 };
+        int before = (int)Get("first");
+        for (int p = 0; p < points.Length; p++) {
+            Point pt = points[p];
+            for (int d = 0; d < deltas.Length; d++) {
+                Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, pt.X, pt.Y, deltas[d]));
+                Check((int)Get("first") == before,
+                    label + " wheel delta " + deltas[d] + " at (" + pt.X + "," + pt.Y + ") never changes first");
+            }
+        }
+    }
+
+    static void VerifyScrollbarLayout(Rectangle a, bool vertical, string label) {
+        Rectangle track = ScrollTrack();
+        Rectangle thumb = ScrollThumb();
+        Rectangle lb = LiveBounds();
+        Rectangle clientRect = new Rectangle(0, 0, lb.Width, lb.Height);
+        Check(!track.IsEmpty && !thumb.IsEmpty, label + " scrollbar rects non-empty");
+        Check(track.Contains(thumb), label + " thumb contained inside track");
+        Check(clientRect.Contains(track), label + " track inside shelf client bounds");
+        int count = Prop("CardCount");
+        for (int s = 0; s < count; s++) {
+            Rectangle cr = (Rectangle)Run("CardRect", s);
+            Check(!track.IntersectsWith(cr), label + " track disjoint from card slot " + s);
+        }
+        Check(a.Contains(lb), label + " shelf inside working area");
+        if (vertical) {
+            Check(track.Height > track.Width && thumb.Height < track.Height && thumb.Height >= 4,
+                label + " vertical scrollbar proportions");
+        } else {
+            Check(track.Width > track.Height && thumb.Width < track.Width && thumb.Width >= 4,
+                label + " horizontal scrollbar proportions");
+        }
+        Check((bool)Run("ContainsShelfPoint", RectCenter(track)) && (bool)Run("ContainsShelfPoint", RectCenter(thumb)),
+            label + " scrollbar centers pass ContainsShelfPoint");
+    }
+
+    static void VerifyVisibleSlotMapping(bool musicPinned, int expectedFirst, string label) {
+        int count = Prop("CardCount");
+        int fileStart = musicPinned ? 1 : 0;
+        if (musicPinned) {
+            Rectangle mc = (Rectangle)Run("CardRect", 0);
+            Check((int)Run("Hit", RectCenter(mc)) == -1, label + " slot 0 stays pinned music");
+        }
+        for (int slot = fileStart; slot < count; slot++) {
+            Rectangle cr = (Rectangle)Run("CardRect", slot);
+            int expectedFile = expectedFirst + (slot - fileStart);
+            Check((int)Run("Hit", RectCenter(cr)) == expectedFile,
+                label + " slot " + slot + " hits file " + expectedFile);
+        }
+    }
+
+    static void VerifyScrollbarNavigation(Rectangle a, bool vertical, bool musicPinned, int maxFirst, string label) {
+        Run("Expand", true);
+        PumpUntil(() => !AnimEnabled(), 500);
+        Run("Expand", true);
+        Check((int)Get("first") == 0, label + " starts at first=0");
+        VerifyScrollbarLayout(a, vertical, label);
+
+        Rectangle lb0 = LiveBounds();
+        Rectangle track = ScrollTrack();
+        Rectangle thumb0 = ScrollThumb();
+        int firstFileSlot = musicPinned ? 1 : 0;
+        Rectangle cardSlot0 = (Rectangle)Run("CardRect", firstFileSlot);
+        Point cardMarginPt = new Point(cardSlot0.X + 4, cardSlot0.Y + 4);
+        AssertWheelNeverChangesFirst(label + " at first=0", RectCenter(track), cardMarginPt);
+
+        // Drag thumb from start through midpoint to maxFirst (+ overshoot), then release outside track
+        Point thumbStart = RectCenter(thumb0);
+        Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, thumbStart.X, thumbStart.Y, 0));
+        Check(LiveBounds() == lb0 && (bool)Get("expanded") && !AnimEnabled() &&
+              Get("mode").ToString() != "File" && Get("mode").ToString() != "Moving",
+            label + " thumb press stays stationary without file/move mode");
+
+        Rectangle thumbMid = thumb0;
+        if (maxFirst >= 2) {
+            Point midPt = TrackPointAt(track, vertical, 0.5);
+            Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, midPt.X, midPt.Y, 0));
+            int firstMid = (int)Get("first");
+            thumbMid = ScrollThumb();
+            Check(firstMid > 0 && firstMid <= maxFirst, label + " thumb mid drag advances first (" + firstMid + ")");
+            Check(AxisStart(thumbMid, vertical) > AxisStart(thumb0, vertical) && track.Contains(thumbMid),
+                label + " thumb mid drag advances thumb inside track");
+            Check(LiveBounds() == lb0 && (bool)Get("expanded") && !AnimEnabled(), label + " thumb mid drag keeps shelf open");
+        }
+
+        Point endDragPt = TrackPointAt(track, vertical, 1.0);
+        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, endDragPt.X, endDragPt.Y, 0));
+        Point overEndPt = TrackOvershootPoint(track, vertical, 16);
+        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, overEndPt.X, overEndPt.Y, 0));
+        int firstEnd = (int)Get("first");
+        Rectangle thumbEnd = ScrollThumb();
+        Check(firstEnd == maxFirst && track.Contains(thumbEnd) && AxisStart(thumbEnd, vertical) >= AxisStart(thumbMid, vertical),
+            label + " thumb end drag clamps at maxFirst=" + maxFirst);
+        VerifyVisibleSlotMapping(musicPinned, maxFirst, label + " at maxFirst");
+        AssertWheelNeverChangesFirst(label + " at maxFirst", RectCenter(track), cardMarginPt);
+
+        Point releaseOut = PointOutsideTrack(track, lb0);
+        Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, releaseOut.X, releaseOut.Y, 0));
+        Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, thumbStart.X, thumbStart.Y, 0));
+        Check((int)Get("first") == maxFirst && Get("mode").ToString() == "Idle",
+            label + " release ends thumb drag and ignores unpressed move");
+
+        // Track click backward from maxFirst
+        Rectangle thumbAtMax = ScrollThumb();
+        Point nearClick = TrackStartClickPoint(track, vertical);
+        Check(track.Contains(nearClick) && !thumbAtMax.Contains(nearClick), label + " near track click is outside thumb");
+        Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, nearClick.X, nearClick.Y, 0));
+        Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, nearClick.X, nearClick.Y, 0));
+        int firstAfterBackClick = (int)Get("first");
+        Check(firstAfterBackClick < maxFirst && firstAfterBackClick >= 0,
+            label + " near track click scrolls backward (" + firstAfterBackClick + ")");
+        Check(AxisStart(ScrollThumb(), vertical) < AxisStart(thumbAtMax, vertical),
+            label + " near track click moves thumb toward start");
+        Check(LiveBounds() == lb0 && (bool)Get("expanded") && !AnimEnabled(), label + " near track click keeps shelf open");
+
+        // Drag thumb back to 0 (with negative overshoot) and release
+        Point curThumbCenter = RectCenter(ScrollThumb());
+        Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, curThumbCenter.X, curThumbCenter.Y, 0));
+        Point startDragPt = TrackPointAt(track, vertical, 0.0);
+        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, startDragPt.X, startDragPt.Y, 0));
+        Point overStartPt = TrackOvershootPoint(track, vertical, -16);
+        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, overStartPt.X, overStartPt.Y, 0));
+        Check((int)Get("first") == 0 && track.Contains(ScrollThumb()), label + " drag back clamps at first=0");
+        Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, releaseOut.X, releaseOut.Y, 0));
+        Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, endDragPt.X, endDragPt.Y, 0));
+        Check((int)Get("first") == 0 && Get("mode").ToString() == "Idle", label + " drag-back release stays at 0");
+
+        // Track click forward from 0 and release
+        Rectangle thumbReset = ScrollThumb();
+        Point farClick = TrackEndClickPoint(track, vertical);
+        Check(track.Contains(farClick) && !thumbReset.Contains(farClick), label + " far track click is outside thumb");
+        Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, farClick.X, farClick.Y, 0));
+        Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, farClick.X, farClick.Y, 0));
+        int firstAfterFwdClick = (int)Get("first");
+        Check(firstAfterFwdClick > 0 && firstAfterFwdClick <= maxFirst,
+            label + " far track click scrolls forward (" + firstAfterFwdClick + ")");
+        Check(AxisStart(ScrollThumb(), vertical) > AxisStart(thumbReset, vertical),
+            label + " far track click moves thumb toward end");
+        Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, nearClick.X, nearClick.Y, 0));
+        Check((int)Get("first") == firstAfterFwdClick && Get("mode").ToString() == "Idle",
+            label + " far track click release stays idle");
+        VerifyVisibleSlotMapping(musicPinned, firstAfterFwdClick, label + " after forward click");
+
+        // Return to first=0 via thumb drag
+        Point fwdThumbCenter = RectCenter(ScrollThumb());
+        Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, fwdThumbCenter.X, fwdThumbCenter.Y, 0));
+        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, startDragPt.X, startDragPt.Y, 0));
+        Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, startDragPt.X, startDragPt.Y, 0));
+        Check((int)Get("first") == 0 && Get("mode").ToString() == "Idle", label + " reset to first=0");
+    }
+
     static bool SendCmdKey(Keys key) {
         Message msg = Message.Create(f.Handle, 0x0100, (IntPtr)key, IntPtr.Zero);
         object[] args = new object[] { msg, key };
@@ -300,7 +517,7 @@ class Test {
         Check(lb.Width > 45 && Prop("CardCount") == 1, "Folder expanded (" + lb.Width + ")");
         Snap("folder");
 
-        // 16-item import & wheel scroll
+        // 16-item import & scrollbar / wheel regression
         string[] names = new string[15];
         for (int i = 0; i < names.Length; i++) {
             names[i] = Path.Combine(root, "Research notes " + i + ".txt");
@@ -315,12 +532,10 @@ class Test {
         PumpUntil(() => !AnimEnabled(), 500);
         Check(((FileSystemInfo[])Get("files")).Length == 16 && Prop("CardCount") == 3, "Import 16 items");
 
-        Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, 40, 80, -120));
-        Check((int)Get("first") == 1, "Wheel scroll down 1");
-        Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, 40, 80, -120));
-        Check((int)Get("first") == 2, "Wheel scroll down 2");
-        Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, 40, 80, 120));
-        Check((int)Get("first") == 1, "Wheel scroll up 1");
+        VerifyScrollbarLayout(a, true, "16-item right edge");
+        Rectangle card0Init = (Rectangle)Run("CardRect", 0);
+        AssertWheelNeverChangesFirst("16-item first=0", new Point(40, 80), RectCenter(card0Init), RectCenter(ScrollTrack()));
+        VerifyScrollbarNavigation(a, true, false, 13, "16-item right edge");
         Snap("full");
 
         // Drag open background: smooth ~210ms shrink, retain grab offset, rapid release, retain file export
@@ -358,8 +573,12 @@ class Test {
         // Rapid release immediately after grip drag start
         Run("Expand", true);
         PumpUntil(() => !AnimEnabled(), 500);
+        Run("Expand", true);
         lb = LiveBounds();
-        Point gripGrab = new Point(lb.Width - 6, 22);
+        Rectangle gripTrack = ScrollTrack();
+        int gripY = gripTrack.IsEmpty ? 8 : Math.Max(4, Math.Min(10, gripTrack.Top / 3));
+        Point gripGrab = new Point(lb.Width - 6, gripY);
+        Check(gripTrack.IsEmpty || !gripTrack.Contains(gripGrab), "Grip grab outside scroll track (" + gripGrab + ")");
         Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, gripGrab.X, gripGrab.Y, 0));
         Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, gripGrab.X, gripGrab.Y + 12, 0));
         Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, gripGrab.X, gripGrab.Y + 12, 0));
@@ -678,7 +897,7 @@ class Test {
         string[] savedLines = File.ReadAllLines(dockFile);
         Check(savedLines.Length == 3, "Saved dock.txt uses 3-line edge format (lines=" + savedLines.Length + ")");
 
-        // Picture thumbnail + multi-level inward zoom + dismissal + normal scrolling + Ctrl-drag text-only guard
+        // Picture thumbnail + multi-level inward zoom + dismissal + wheel never scrolls + Ctrl-drag text-only guard
         f.Close();
         string picRoot = Path.GetFullPath(@"work\pic" + Guid.NewGuid().ToString("N"));
         string picSrcDir = Directory.CreateDirectory(Path.Combine(picRoot, "src")).FullName;
@@ -723,12 +942,13 @@ class Test {
         int txtIdx = Array.FindIndex(picFiles, x => x.Name.EndsWith(".txt", StringComparison.OrdinalIgnoreCase));
         Check(txtIdx >= 0 && !(bool)StaticRun("IsPictureFile", picFiles[txtIdx]), "Text file is not a picture file");
 
-        // Ensure picture file is visible in a visible slot, and start at first=1 if needed so scroll-up would visibly change first
-        if (imgIdx > 2) {
-            Set("first", Math.Max(0, imgIdx - 1));
+        // Ensure picture file is visible in a visible slot, preferring first=1 when imgIdx is 1..3 so both +/- wheel would be in bounds
+        if (imgIdx >= 1 && imgIdx <= 3) {
+            Set("first", 1);
             Run("PresentFrame");
-        } else if (imgIdx == 0 && picFiles.Length > 3) {
-            // Scroll down once then back or test from slot 0; test both!
+        } else if (imgIdx > 3) {
+            Set("first", Math.Max(0, imgIdx - 2));
+            Run("PresentFrame");
         }
 
         // Wait for off-UI real thumbnail bitmap to populate cache for the picture item
@@ -737,6 +957,11 @@ class Test {
             return cached != null && (cached.Width > 38 || cached.Height > 44 || cached.GetPixel(cached.Width / 2, cached.Height / 2).A > 0);
         }, 2000);
         Pump(150);
+
+        // Refresh programmatic linger after thumbnail setup wait so shelf stays open for wheel/zoom tests
+        Run("Expand", true);
+        PumpUntil(() => !AnimEnabled(), 500);
+        Run("Expand", true);
 
         int imgSlot = imgIdx - (int)Get("first");
         Rectangle imgCard = (Rectangle)Run("CardRect", imgSlot);
@@ -754,23 +979,16 @@ class Test {
             ? new Point(((Rectangle)Run("CardRect", txtSlot)).X + 62, ((Rectangle)Run("CardRect", txtSlot)).Y + 45)
             : Point.Empty;
 
-        // 1) Normal scrolling when zooming is closed: downward wheel over picture icon scrolls shelf
+        // 1) Wheel NEVER changes first even when zooming is closed (downward wheel over picture icon does neither)
         int firstBefore = (int)Get("first");
         Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, imgIconPt.X, imgIconPt.Y, -120));
-        int firstAfterDown = (int)Get("first");
-        Check(firstAfterDown == Math.Min(picFiles.Length - Prop("CardCount"), firstBefore + 1), "Wheel down when closed scrolls shelf normally (" + firstAfterDown + ")");
-        imgSlot = imgIdx - firstAfterDown;
-        if (imgSlot < 0 || imgSlot >= Prop("CardCount")) {
-            Set("first", Math.Max(0, imgIdx));
-            Run("PresentFrame");
-            imgSlot = imgIdx - (int)Get("first");
-        }
-        imgCard = (Rectangle)Run("CardRect", imgSlot);
-        imgIconPt = new Point(imgCard.X + imgCard.Width / 2, imgCard.Y + 45);
-        imgLabelPt = new Point(imgCard.X + imgCard.Width / 2, imgCard.Y + 90);
-        imgMarginPt = new Point(imgCard.X + 6, imgCard.Y + 40);
+        Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, imgIconPt.X, imgIconPt.Y, -60));
+        Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, imgIconPt.X, imgIconPt.Y, -60));
+        Form pzBeforeZoom = GetZoomForm();
+        Check((int)Get("first") == firstBefore && (pzBeforeZoom == null || !(bool)ZoomProp(pzBeforeZoom, "IsOpen")),
+            "Wheel down when closed never changes first and does not open zoom (" + firstBefore + ")");
 
-        // 2) Wheel up over picture icon opens level 1 without scrolling shelf
+        // 2) Wheel up over picture icon opens level 1 without changing first
         int stableFirst = (int)Get("first");
         Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, imgIconPt.X, imgIconPt.Y, 120));
         Form pz = GetZoomForm();
@@ -795,7 +1013,7 @@ class Test {
             "Level 2 preview enlarges inward within monitor (" + pz2 + ")");
 
         Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, imgIconPt.X, imgIconPt.Y, 120));
-        Check((int)ZoomProp(pz, "Level") == 3, "Third wheel up reaches level 3");
+        Check((int)ZoomProp(pz, "Level") == 3 && (int)Get("first") == stableFirst, "Third wheel up reaches level 3 without scrolling");
         PumpUntil(() => !(bool)ZoomProp(pz, "IsAnimating"), 1000);
         Rectangle pz3 = LiveFormBounds(pz);
         Check(pz3.Width > pz2.Width && pz3.Height > pz2.Height && a.Contains(pz3) && pz3.Right <= lb.Left,
@@ -805,7 +1023,7 @@ class Test {
 
         SnapZoomComposite("picture-zoom", pz);
 
-        // 4) Downward wheel reduces then dismisses without scrolling on the dismissing notch
+        // 4) Downward wheel reduces then dismisses without changing first on or after dismissing notch
         Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, imgIconPt.X, imgIconPt.Y, -120));
         Check((int)ZoomProp(pz, "Level") == 2 && (int)Get("first") == stableFirst, "Wheel down reduces level 3 -> 2");
         PumpUntil(() => !(bool)ZoomProp(pz, "IsAnimating"), 1000);
@@ -813,35 +1031,42 @@ class Test {
         Check(pzBack2.Width < pz3.Width && pzBack2.Height < pz3.Height, "Reduced preview shrinks smoothly (" + pzBack2 + ")");
 
         Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, imgIconPt.X, imgIconPt.Y, -120));
-        Check((int)ZoomProp(pz, "Level") == 1, "Wheel down reduces level 2 -> 1");
+        Check((int)ZoomProp(pz, "Level") == 1 && (int)Get("first") == stableFirst, "Wheel down reduces level 2 -> 1");
         Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, imgIconPt.X, imgIconPt.Y, -120));
         Check(!(bool)ZoomProp(pz, "IsOpen") && !pz.Visible && (int)Get("first") == stableFirst, "Wheel down at level 1 dismisses without scrolling");
+        Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, imgIconPt.X, imgIconPt.Y, -120));
+        Check(!(bool)ZoomProp(pz, "IsOpen") && (int)Get("first") == stableFirst, "Extra wheel down after dismissal keeps first unchanged");
 
-        // 5) Normal scrolling on labels, margins, non-images
+        // 5) Wheel never changes first on labels, margins, non-images, or scrollbar
+        Run("Expand", true);
+        PumpUntil(() => !AnimEnabled(), 500);
+        Run("Expand", true);
         Set("first", 1);
         Run("PresentFrame");
         imgSlot = imgIdx - 1;
         if (imgSlot >= 0 && imgSlot < Prop("CardCount")) {
             Rectangle rc = (Rectangle)Run("CardRect", imgSlot);
             Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, rc.X + rc.Width / 2, rc.Y + 92, 120));
-            Check((int)Get("first") == 0 && !(bool)ZoomProp(pz, "IsOpen"), "Wheel up on card label scrolls normally without opening zoom");
+            Check((int)Get("first") == 1 && !(bool)ZoomProp(pz, "IsOpen"), "Wheel up on card label never changes first or opens zoom");
+            Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, rc.X + rc.Width / 2, rc.Y + 92, -120));
+            Check((int)Get("first") == 1 && !(bool)ZoomProp(pz, "IsOpen"), "Wheel down on card label never changes first");
 
-            Set("first", 1);
-            Run("PresentFrame");
             rc = (Rectangle)Run("CardRect", imgIdx - 1);
             Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, rc.X + 6, rc.Y + 40, 120));
-            Check((int)Get("first") == 0 && !(bool)ZoomProp(pz, "IsOpen"), "Wheel up on card margin scrolls normally without opening zoom");
+            Check((int)Get("first") == 1 && !(bool)ZoomProp(pz, "IsOpen"), "Wheel up on card margin never changes first or opens zoom");
+            Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, rc.X + 6, rc.Y + 40, -120));
+            Check((int)Get("first") == 1 && !(bool)ZoomProp(pz, "IsOpen"), "Wheel down on card margin never changes first");
         }
         for (int s = 0; s < Prop("CardCount"); s++) {
             int fIdx = (int)Get("first") + s;
             if (!((bool)StaticRun("IsPictureFile", picFiles[fIdx]))) {
                 Rectangle nrc = (Rectangle)Run("CardRect", s);
-                int beforeNonImg = (int)Get("first");
-                Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, nrc.X + nrc.Width / 2, nrc.Y + 45, -120));
-                Check((int)Get("first") == beforeNonImg + 1 && !(bool)ZoomProp(pz, "IsOpen"), "Wheel on non-image icon scrolls normally");
+                AssertWheelNeverChangesFirst("Non-image icon", new Point(nrc.X + nrc.Width / 2, nrc.Y + 45));
+                Check(!(bool)ZoomProp(pz, "IsOpen"), "Wheel on non-image icon never opens zoom");
                 break;
             }
         }
+        AssertWheelNeverChangesFirst("Picture bank scrollbar track", RectCenter(ScrollTrack()));
 
         // 6) Dismissal triggers: Esc, Leave, Collapse, Drag, plus Left-edge inward placement
         Set("first", Math.Max(0, imgIdx));
@@ -1023,6 +1248,9 @@ class Test {
                 bool canOwnOsDeleteHotkey = TryProbeRegisterDeleteHotkey(probeWin.Handle);
 
                 // Hover card slot 1 without activation
+                Run("Expand", true);
+                PumpUntil(() => !AnimEnabled(), 500);
+                Run("Expand", true);
                 Rectangle card1 = (Rectangle)Run("CardRect", 1);
                 Point card1Client = new Point(card1.X + card1.Width / 2, card1.Y + card1.Height / 2);
                 lb = LiveBounds();
@@ -1081,6 +1309,9 @@ class Test {
                     "Selected non-hovered card remains intact");
 
                 // Outside cards (rail, margin, outside shelf) and covered window never register or delete
+                Run("Expand", true);
+                PumpUntil(() => !AnimEnabled(), 500);
+                Run("Expand", true);
                 lb = LiveBounds();
                 Point railPt = new Point(lb.Width - 6, lb.Height / 2);
                 virtualCursor = new Point(lb.X + railPt.X, lb.Y + railPt.Y);
@@ -1128,6 +1359,8 @@ class Test {
                 }
                 SetWindowPos(f.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 Application.DoEvents();
+                Run("Expand", true);
+                PumpUntil(() => !AnimEnabled(), 500);
 
                 // Re-sync over uncovered card 0
                 Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, delCard0Client.X, delCard0Client.Y, 0));
@@ -1174,6 +1407,8 @@ class Test {
                     "Delete blocked while context menu is open");
                 ctxMenu.Close();
                 Application.DoEvents();
+                Run("Expand", true);
+                PumpUntil(() => !AnimEnabled(), 500);
 
                 // Re-hover card 0, verify animation guard and release on OnMouseLeave / WM_ACTIVATEAPP / Collapse / Close
                 Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, delCard0Client.X, delCard0Client.Y, 0));
@@ -1188,6 +1423,8 @@ class Test {
                 }
 
                 // Re-enter and check WM_ACTIVATEAPP(0) deactivation release
+                Run("Expand", true);
+                PumpUntil(() => !AnimEnabled(), 500);
                 Run("OnMouseEnter", EventArgs.Empty);
                 Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, delCard0Client.X, delCard0Client.Y, 0));
                 if (canOwnOsDeleteHotkey) Check(HotkeyRegistered("deleteHotkey"), "Delete hotkey active before app deactivation");
@@ -1226,6 +1463,7 @@ class Test {
         }
 
         RunMusicSimulationTests(a);
+        RunScrollbarTests(a);
     }
 
     static void RunMusicSimulationTests(Rectangle a) {
@@ -1360,11 +1598,24 @@ class Test {
             Check((int)Run("Hit", p0) == -1 && (int)Run("Hit", p1) == 0 && (int)Run("Hit", p2) == 1,
                 "Layout cache invalidated at same slot count: slot 0 music, slots 1-2 files 0-1");
 
-            // Scroll files separately after pinned music slot
-            Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, p0.X, p0.Y, -120));
-            Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, p0.X, p0.Y, -120));
+            // Scroll files separately via scrollbar after pinned music slot (wheel never scrolls)
+            Rectangle musicTrack = ScrollTrack();
+            Rectangle musicThumb = ScrollThumb();
+            Rectangle musicClientRect = new Rectangle(0, 0, LiveBounds().Width, LiveBounds().Height);
+            Check(!musicTrack.IsEmpty && !musicThumb.IsEmpty &&
+                  musicClientRect.Contains(musicTrack) && musicTrack.Contains(musicThumb) &&
+                  !musicTrack.IntersectsWith(c0) && !musicTrack.IntersectsWith(c1) &&
+                  !musicTrack.IntersectsWith(c2),
+                "Music pinned overflow displays non-overlapping scrollbar");
+            AssertWheelNeverChangesFirst("Music pinned with 4 files", p0, p1, p2, RectCenter(musicTrack));
+
+            Point mThumbStart = RectCenter(musicThumb);
+            Point mTrackEnd = TrackPointAt(musicTrack, true, 1.0);
+            Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, mThumbStart.X, mThumbStart.Y, 0));
+            Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, mTrackEnd.X, mTrackEnd.Y, 0));
+            Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, mTrackEnd.X, mTrackEnd.Y, 0));
             Check((int)Get("first") == 2 && (int)Run("Hit", p0) == -1 && (int)Run("Hit", p1) == 2 && (int)Run("Hit", p2) == 3,
-                "Files scroll independently after pinned music slot up to maxFirst=2");
+                "Files scroll via scrollbar independently after pinned music slot up to maxFirst=2");
 
             // Disabling music clamps first=2 -> maxFirst=1 and invalidates cache back to file slot 0
             Set("simulatedMusicAvailable", false);
@@ -1389,8 +1640,11 @@ class Test {
             Run("PresentFrame");
             Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, p0.X, p0.Y, 120));
             Form pz = GetZoomForm();
-            Check((int)Get("first") == 0 && (pz == null || !(bool)ZoomProp(pz, "IsOpen")),
-                "Wheel up on music card scrolls files without triggering PictureZoom");
+            Check((int)Get("first") == 1 && (pz == null || !(bool)ZoomProp(pz, "IsOpen")),
+                "Wheel up on music card never changes first and never triggers PictureZoom");
+            Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, p0.X, p0.Y, -120));
+            Check((int)Get("first") == 1 && (pz == null || !(bool)ZoomProp(pz, "IsOpen")),
+                "Wheel down on music card never changes first and never triggers PictureZoom");
 
             Set("first", Math.Min(2, picIdx));
             Run("PresentFrame");
@@ -1399,7 +1653,8 @@ class Test {
             Point picIconPt = new Point(picRect.X + picRect.Width / 2, picRect.Y + 45);
             Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, picIconPt.X, picIconPt.Y, 120));
             pz = GetZoomForm();
-            Check(pz != null && (bool)ZoomProp(pz, "IsOpen"), "Wheel up on shifted picture card opens PictureZoom");
+            Check(pz != null && (bool)ZoomProp(pz, "IsOpen") && (int)Get("first") == Math.Min(2, picIdx),
+                "Wheel up on shifted picture card opens PictureZoom without changing first");
             SendCmdKey(Keys.Escape);
 
             // Delete hovered file in slot 1 keeps music card pinned
@@ -1411,6 +1666,148 @@ class Test {
             Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, p1.X, p1.Y, 0));
             Check((int)Get("hover") == 0 && SendCmdKey(Keys.Delete) && ((FileSystemInfo[])Get("files")).Length == 3 && Prop("CardCount") == 3,
                 "Deleting hovered file in slot 1 removes file while keeping music pinned");
+            Check(!ScrollTrack().IsEmpty && !ScrollThumb().IsEmpty,
+                "3 files with music pinned overflows (FileSlots=2) so scrollbar remains visible");
+            Set("simulatedMusicAvailable", false);
+            Run("SyncMusicState");
+            Check(ScrollTrack().IsEmpty && ScrollThumb().IsEmpty,
+                "3 files without music fits (FileSlots=3) so scrollbar disappears");
+        } finally {
+            if (f != null && !f.IsDisposed) f.Close();
+        }
+    }
+
+    static void RunScrollbarTests(Rectangle a) {
+        string scrollRoot = Path.GetFullPath(@"work\scroll" + Guid.NewGuid().ToString("N"));
+        string srcDir = Directory.CreateDirectory(Path.Combine(scrollRoot, "src")).FullName;
+        string[] files = new string[8];
+        for (int i = 0; i < 7; i++) {
+            files[i] = Path.Combine(srcDir, string.Format("item-{0:D2}.txt", i));
+            File.WriteAllText(files[i], "Item " + i);
+        }
+        files[7] = Path.Combine(srcDir, "item-07.png");
+        using (var img = new Bitmap(120, 120, PixelFormat.Format32bppArgb)) {
+            using (var g = Graphics.FromImage(img)) g.Clear(Color.FromArgb(60, 140, 220));
+            img.Save(files[7], ImageFormat.Png);
+        }
+
+        Open(scrollRoot);
+        try {
+            Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
+
+            // 1) Overflow-only: empty (collapsed/expanded, with/without music) has empty scrollbar rects
+            Check(ScrollTrack().IsEmpty && ScrollThumb().IsEmpty, "Collapsed empty bank has empty scrollbar rects");
+            Run("Expand", true);
+            PumpUntil(() => !AnimEnabled(), 500);
+            Check(ScrollTrack().IsEmpty && ScrollThumb().IsEmpty, "Expanded empty bank has empty scrollbar rects");
+
+            Set("simulatedMusicAvailable", true);
+            Run("SyncMusicState");
+            Check(ScrollTrack().IsEmpty && ScrollThumb().IsEmpty, "Expanded empty bank with music has empty scrollbar rects");
+
+            // 2 files + music pinned (FileSlots=2, maxFirst=0) -> no overflow
+            var dropTwo = new DragEventArgs(
+                new DataObject(DataFormats.FileDrop, new[] { files[0], files[1] }),
+                0, 0, 0, DragDropEffects.Copy, DragDropEffects.None);
+            Run("OnDragEnter", dropTwo);
+            Run("OnDragDrop", dropTwo);
+            PumpUntil(() => ((FileSystemInfo[])Get("files")).Length == 2, 3000);
+            Check(ScrollTrack().IsEmpty && ScrollThumb().IsEmpty, "2 files with music pinned (no overflow) has empty scrollbar rects");
+
+            // 3 files: no music -> empty; with music -> overflow (maxFirst=1) and navigable; music off -> empty again
+            var dropThird = new DragEventArgs(
+                new DataObject(DataFormats.FileDrop, new[] { files[2] }),
+                0, 0, 0, DragDropEffects.Copy, DragDropEffects.None);
+            Run("OnDragEnter", dropThird);
+            Run("OnDragDrop", dropThird);
+            PumpUntil(() => ((FileSystemInfo[])Get("files")).Length == 3, 3000);
+
+            Set("simulatedMusicAvailable", false);
+            Run("SyncMusicState");
+            Check(Prop("FileSlots") == 3 && ScrollTrack().IsEmpty && ScrollThumb().IsEmpty,
+                "3 files without music (no overflow) has empty scrollbar rects");
+
+            Set("simulatedMusicAvailable", true);
+            Run("SyncMusicState");
+            Check(Prop("FileSlots") == 2 && !ScrollTrack().IsEmpty && !ScrollThumb().IsEmpty,
+                "3 files with music pinned (overflow=1) exposes scrollbar rects");
+            VerifyScrollbarNavigation(a, true, true, 1, "3-file music overflow");
+
+            Set("simulatedMusicAvailable", false);
+            Run("SyncMusicState");
+            Check(ScrollTrack().IsEmpty && ScrollThumb().IsEmpty,
+                "Disabling music at 3 files removes overflow and clears scrollbar rects");
+
+            // 2) Import remaining 5 files -> 8 total; collapsed always hides scrollbar
+            var dropRest = new DragEventArgs(
+                new DataObject(DataFormats.FileDrop, new[] { files[3], files[4], files[5], files[6], files[7] }),
+                0, 0, 0, DragDropEffects.Copy, DragDropEffects.None);
+            Run("OnDragEnter", dropRest);
+            Run("OnDragDrop", dropRest);
+            PumpUntil(() => ((FileSystemInfo[])Get("files")).Length == 8, 3000);
+            Run("Expand", false);
+            PumpUntil(() => !AnimEnabled(), 400);
+            Check(ScrollTrack().IsEmpty && ScrollThumb().IsEmpty, "Collapsed 8-file bank hides scrollbar rects");
+
+            // 3) All 4 edges, both without music (maxFirst=5) and with music pinned (maxFirst=6)
+            Point[] edgePts = {
+                new Point(a.Left, a.Top + a.Height / 2),
+                new Point(a.Right - 1, a.Top + a.Height / 2),
+                new Point(a.Left + a.Width / 2, a.Top),
+                new Point(a.Left + a.Width / 2, a.Bottom - 1)
+            };
+            string[] edgeNames = { "Left", "Right", "Top", "Bottom" };
+            bool[] edgeVertical = { true, true, false, false };
+
+            for (int m = 0; m < 2; m++) {
+                bool musicPinned = m == 1;
+                Set("simulatedMusicAvailable", musicPinned);
+                Run("SyncMusicState");
+                int maxFirst = musicPinned ? 6 : 5;
+
+                for (int e = 0; e < edgePts.Length; e++) {
+                    Run("MoveTo", edgePts[e]);
+                    Run("Expand", true);
+                    PumpUntil(() => !AnimEnabled(), 500);
+
+                    string label = edgeNames[e] + (musicPinned ? "+Music" : "");
+                    VerifyScrollbarNavigation(a, edgeVertical[e], musicPinned, maxFirst, label);
+
+                    // Card export Mode.File still works after scrollbar drag/click & release
+                    int cardSlot = musicPinned ? 1 : 0;
+                    Rectangle cr = (Rectangle)Run("CardRect", cardSlot);
+                    Point cardCenter = RectCenter(cr);
+                    Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, cardCenter.X, cardCenter.Y, 0));
+                    Check(Get("mode").ToString() == "File", label + " card press enters File mode after scrollbar use");
+                    Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, cardCenter.X, cardCenter.Y, 0));
+
+                    Run("Expand", false);
+                    PumpUntil(() => !AnimEnabled() && (double)Get("openness") == 0.0, 500);
+                    Check(ScrollTrack().IsEmpty && ScrollThumb().IsEmpty, label + " collapsed clears scrollbar rects");
+                }
+            }
+
+            // 4) Deleting files back down to FileSlots removes scrollbar rects
+            Set("simulatedMusicAvailable", false);
+            Run("SyncMusicState");
+            Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
+            Run("Expand", true);
+            PumpUntil(() => !AnimEnabled(), 500);
+            Check(!ScrollTrack().IsEmpty && !ScrollThumb().IsEmpty, "8 files right edge has scrollbar before trimming");
+
+            object bankObj = Get("bank");
+            MethodInfo removeMethod = bankObj.GetType().GetMethod("Remove", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            MethodInfo refreshFilesMethod = t.GetMethod("RefreshFiles", flags, null, new[] { typeof(bool) }, null);
+            Check(removeMethod != null && refreshFilesMethod != null, "Bank.Remove and Shelf.RefreshFiles(bool) methods exist");
+            while (((FileSystemInfo[])Get("files")).Length > 3) {
+                FileSystemInfo[] cur = (FileSystemInfo[])Get("files");
+                removeMethod.Invoke(bankObj, new object[] { cur[cur.Length - 1] });
+                refreshFilesMethod.Invoke(f, new object[] { true });
+            }
+            Check(((FileSystemInfo[])Get("files")).Length == 3 && (int)Get("first") == 0,
+                "Trimmed back to 3 files with first=0");
+            Check(ScrollTrack().IsEmpty && ScrollThumb().IsEmpty,
+                "Trimming overflow back to FileSlots=3 clears scrollbar rects");
         } finally {
             if (f != null && !f.IsDisposed) f.Close();
         }

@@ -12,7 +12,7 @@ using System.Windows.Forms;
 sealed partial class Shelf : Form
 {
     enum Edge { Left, Right, Top, Bottom }
-    enum Mode { Idle, Handle, Moving, File, Export }
+    enum Mode { Idle, Handle, Moving, File, Export, Scroll }
 
     const int WM_SETTINGCHANGE = 0x001A;
     const int WM_ACTIVATEAPP = 0x001C;
@@ -290,7 +290,9 @@ sealed partial class Shelf : Form
     DragDropEffects lastDragEffect;
     Point start, desktopDropPoint;
     Rectangle grip, body;
-    int first, selected = -1, hover = -1, wheel, pending;
+    int first, selected = -1, hover = -1, pending;
+    bool hoverScrollbar;
+    double scrollDragGrabOffset;
     FileSystemInfo[] files;
     FileSystemInfo pressed;
     readonly Bank bank;
@@ -311,6 +313,7 @@ sealed partial class Shelf : Form
     bool pointerInside;
     bool mouseLeaveTracking;
     bool handlingMouseLeave;
+    bool suppressMouseEnterExpand;
     struct HotkeySlot {
         public readonly int Id;
         public readonly uint Modifiers;
@@ -446,12 +449,13 @@ sealed partial class Shelf : Form
                 SyncHotkeys();
                 return;
             }
-            if (IsCursorOnShelf()) {
+            if (IsPointerOverVisibleShelf()) {
                 pointerInside = true;
                 leaveAtTicks = DeadlineTicks(LeaveCollapseDelayMs);
                 SyncHotkeys();
                 return;
             }
+            ClearHoveredState();
             if (pointerInside) {
                 pointerInside = false;
                 DismissPictureZoom();
@@ -521,6 +525,7 @@ sealed partial class Shelf : Form
         if (availabilityChanged) {
             lastMusicAvailable = hasMusic;
             DismissPictureZoom();
+            CancelScrollDrag(false);
             int maxFirst = Math.Max(0, FileCount - FileSlots);
             if (first > maxFirst) first = maxFirst;
             if (first < 0) first = 0;
@@ -528,14 +533,18 @@ sealed partial class Shelf : Form
             if (selected >= FileCount) selected = -1;
             Arrange();
         } else {
+            if (!HasScrollOverflow) CancelScrollDrag(false);
             Arrange();
             PresentFrame();
         }
         if (expanded && !animation.Enabled && mode == Mode.Idle && !dropping && !modal && !menu.Visible &&
             MouseButtons == MouseButtons.None && IsPointerOverVisibleShelf()) {
-            int nextHover = Hit(ScreenToClientPoint(CurrentCursorPosition()));
-            if (nextHover != hover) {
+            Point pt = ScreenToClientPoint(CurrentCursorPosition());
+            int nextHover = Hit(pt);
+            bool nextScrollHover = IsScrollInteractive && ScrollHitRect().Contains(pt);
+            if (nextHover != hover || nextScrollHover != hoverScrollbar) {
                 hover = nextHover;
+                hoverScrollbar = nextScrollHover;
                 PresentFrame();
             }
         }
@@ -718,9 +727,18 @@ sealed partial class Shelf : Form
         if (TrackMouseEvent(ref tme)) mouseLeaveTracking = true;
     }
 
+    void ClearHoveredState() {
+        if (hover != -1 || hoverMusicCard || hoverScrollbar) {
+            hover = -1;
+            hoverMusicCard = false;
+            hoverScrollbar = false;
+            PresentFrame();
+        }
+    }
+
     void HandlePointerLeave() {
         DismissPictureZoom();
-        if (hover != -1 || hoverMusicCard) { hover = -1; hoverMusicCard = false; PresentFrame(); }
+        ClearHoveredState();
         suppressHotkeyUntilPointerActivity = false;
         if (pointerInside) {
             pointerInside = false;
@@ -756,8 +774,20 @@ sealed partial class Shelf : Form
                     else leaveAtTicks = DeadlineTicks(LeaveCollapseDelayMs);
                     SyncHotkeys();
                 }
+                base.WndProc(ref m);
+            } else {
+                bool prevSuppress = suppressMouseEnterExpand;
+                if (mode == Mode.Idle && MouseButtons == MouseButtons.None) {
+                    suppressMouseEnterExpand = true;
+                    ClearHoveredState();
+                    if (Cursor != Cursors.Default) Cursor = Cursors.Default;
+                }
+                try {
+                    base.WndProc(ref m);
+                } finally {
+                    suppressMouseEnterExpand = prevSuppress;
+                }
             }
-            base.WndProc(ref m);
             return;
         }
         if (m.Msg == WM_MOUSELEAVE) {
@@ -845,6 +875,8 @@ sealed partial class Shelf : Form
         else DismissPictureZoom();
         expanded = show;
         hover = -1;
+        hoverMusicCard = false;
+        hoverScrollbar = false;
         origin = openness;
         double target = show ? 1.0 : 0.0;
         double distance = Math.Abs(target - origin);
@@ -878,11 +910,22 @@ sealed partial class Shelf : Form
         if (finished) {
             if (expanded && mode == Mode.Idle && !dropping && !modal && !menu.Visible &&
                 MouseButtons == MouseButtons.None && IsPointerOverVisibleShelf()) {
-                int nextHover = Hit(ScreenToClientPoint(CurrentCursorPosition()));
-                if (nextHover != hover) {
+                Point client = ScreenToClientPoint(CurrentCursorPosition());
+                pointerInside = true;
+                leaveAtTicks = DeadlineTicks(LeaveCollapseDelayMs);
+                int nextHover = Hit(client);
+                bool overScroll = IsScrollInteractive && ScrollHitRect().Contains(client);
+                bool overMusic = !overScroll && HasMusic && body.Contains(client) && CardRect(0).Contains(client);
+                if (nextHover != hover || overMusic != hoverMusicCard || overScroll != hoverScrollbar) {
                     hover = nextHover;
+                    hoverMusicCard = overMusic;
+                    hoverScrollbar = overScroll;
                     PresentFrame();
                 }
+                Cursor nextCursor = CursorForPoint(client, nextHover, overScroll);
+                if (Cursor != nextCursor) Cursor = nextCursor;
+            } else if (!IsPointerOverVisibleShelf()) {
+                ClearHoveredState();
             }
             SyncHotkeys();
             SyncMusicTimer();
@@ -924,6 +967,7 @@ sealed partial class Shelf : Form
 
     void RefreshFiles(bool keepScroll) {
         DismissPictureZoom();
+        CancelScrollDrag(false);
         files = bank.Load();
         Arrange();
         if (keepScroll) {
@@ -1310,6 +1354,7 @@ sealed partial class Shelf : Form
         dropping = e.Effect != DragDropEffects.None;
         if (dropping) {
             DismissPictureZoom();
+            CancelScrollDrag(false);
             Expand(true);
         }
         PresentFrame();
@@ -1318,6 +1363,7 @@ sealed partial class Shelf : Form
     protected override void OnDragOver(DragEventArgs e) { e.Effect = dropping ? e.AllowedEffect & DragDropEffects.Copy : DragDropEffects.None; }
     protected override void OnDragLeave(EventArgs e) {
         dropping = false;
+        CancelScrollDrag(false);
         pointerInside = false;
         leaveAtTicks = DeadlineTicks(DragLeaveDelayMs);
         if (expanded) timer.Start();
@@ -1327,7 +1373,7 @@ sealed partial class Shelf : Form
     protected override void OnDragDrop(DragEventArgs e) {
         bool accepted = dropping && (e.AllowedEffect & DragDropEffects.Copy) != 0;
         e.Effect = accepted ? DragDropEffects.Copy : DragDropEffects.None;
-        dropping = false; PresentFrame(); SyncHotkeys();
+        dropping = false; CancelScrollDrag(false); PresentFrame(); SyncHotkeys();
         if (accepted) Import(e.Data.GetData(DataFormats.FileDrop) as string[]);
     }
 
@@ -1544,16 +1590,19 @@ sealed partial class Shelf : Form
     void MenuAt(Point p, int i) {
         if (IsDisposed || Disposing) return;
         DismissPictureZoom();
+        CancelScrollDrag(true);
         if (!menuClosedHooked) {
             menuClosedHooked = true;
             menu.Closed += delegate {
                 if (!IsDisposed && !Disposing) {
-                    int nextHover = (expanded && !animation.Enabled && mode == Mode.Idle &&
-                        !dropping && !modal && IsPointerOverVisibleShelf())
-                        ? Hit(ScreenToClientPoint(CurrentCursorPosition()))
-                        : -1;
-                    if (nextHover != hover) {
+                    bool canHover = expanded && !animation.Enabled && mode == Mode.Idle &&
+                        !dropping && !modal && IsPointerOverVisibleShelf();
+                    Point pt = canHover ? ScreenToClientPoint(CurrentCursorPosition()) : Point.Empty;
+                    int nextHover = canHover ? Hit(pt) : -1;
+                    bool nextScrollHover = canHover && IsScrollInteractive && ScrollHitRect().Contains(pt);
+                    if (nextHover != hover || nextScrollHover != hoverScrollbar) {
                         hover = nextHover;
+                        hoverScrollbar = nextScrollHover;
                         PresentFrame();
                     }
                     SyncHotkeys();
@@ -1628,6 +1677,7 @@ sealed partial class Shelf : Form
 
     protected override void OnMouseEnter(EventArgs e) {
         base.OnMouseEnter(e);
+        if (suppressMouseEnterExpand) return;
         if (IsHandleCreated && !IsDisposed) EnsureMouseLeaveTracking();
         if (mode == Mode.Idle && !dropping && !suppressHoverUntilCollapsed && MouseButtons == MouseButtons.None) {
             suppressHotkeyUntilPointerActivity = false;
@@ -1648,6 +1698,99 @@ sealed partial class Shelf : Form
         return music != null && HandleMusicClick(clientPoint, musicRect);
     }
 
+    void CancelScrollDrag(bool repaint) {
+        bool changed = hoverScrollbar || mode == Mode.Scroll;
+        if (mode == Mode.Scroll)
+            mode = Mode.Idle;
+        hoverScrollbar = false;
+        if (Capture) Capture = false;
+        if (repaint && changed)
+            PresentFrame();
+    }
+
+    Cursor CursorForPoint(Point location, int hoveredCard, bool overScroll) {
+        if (overScroll || mode == Mode.Scroll) return Cursors.Default;
+        if (RailHit(location)) return Cursors.SizeAll;
+        return hoveredCard >= 0 ? Cursors.Hand : Cursors.Default;
+    }
+
+    bool HandleScrollMouseDown(Point location) {
+        if (!IsScrollInteractive) return false;
+        Rectangle track, thumb, hit;
+        ComputeScrollGeometry(out track, out thumb, out hit);
+        if (hit.IsEmpty || !hit.Contains(location) || track.IsEmpty || thumb.IsEmpty)
+            return false;
+
+        bool vertical = Vertical;
+        int coord = vertical ? location.Y : location.X;
+        int thumbStart = vertical ? thumb.Top : thumb.Left;
+        int thumbEnd = vertical ? thumb.Bottom : thumb.Right;
+        int trackStart = vertical ? track.Top : track.Left;
+        int trackLen = vertical ? track.Height : track.Width;
+        int thumbLen = vertical ? thumb.Height : thumb.Width;
+        int travel = Math.Max(0, trackLen - thumbLen);
+        int maxFirst = Math.Max(0, FileCount - FileSlots);
+
+        mode = Mode.Scroll;
+        hover = -1;
+        hoverMusicCard = false;
+        hoverScrollbar = true;
+        Capture = true;
+
+        if (coord >= thumbStart && coord < thumbEnd) {
+            scrollDragGrabOffset = coord - thumbStart;
+        } else {
+            scrollDragGrabOffset = thumbLen * 0.5;
+            if (travel > 0 && maxFirst > 0) {
+                double desiredThumbStart = coord - scrollDragGrabOffset;
+                double frac = Math.Max(0.0, Math.Min(1.0, (desiredThumbStart - trackStart) / travel));
+                int nextFirst = (int)Math.Round(frac * maxFirst);
+                if (coord < thumbStart)
+                    nextFirst = Math.Min(first - 1, nextFirst);
+                else
+                    nextFirst = Math.Max(first + 1, nextFirst);
+                first = Math.Max(0, Math.Min(maxFirst, nextFirst));
+            }
+        }
+
+        PresentFrame();
+        SyncHotkeys();
+        if (Cursor != Cursors.Default) Cursor = Cursors.Default;
+        return true;
+    }
+
+    void HandleScrollDragMove(Point location) {
+        if (!IsScrollInteractive) {
+            CancelScrollDrag(true);
+            SyncHotkeys();
+            return;
+        }
+
+        Rectangle track, thumb, hit;
+        ComputeScrollGeometry(out track, out thumb, out hit);
+        if (track.IsEmpty || thumb.IsEmpty) return;
+
+        int trackStart = Vertical ? track.Top : track.Left;
+        int trackLen = Vertical ? track.Height : track.Width;
+        int thumbLen = Vertical ? thumb.Height : thumb.Width;
+        int travel = Math.Max(0, trackLen - thumbLen);
+        int maxFirst = Math.Max(0, FileCount - FileSlots);
+        int coord = Vertical ? location.Y : location.X;
+
+        if (travel > 0 && maxFirst > 0) {
+            double desiredThumbStart = coord - scrollDragGrabOffset;
+            double frac = Math.Max(0.0, Math.Min(1.0, (desiredThumbStart - trackStart) / travel));
+            int nextFirst = Math.Max(0, Math.Min(maxFirst, (int)Math.Round(frac * maxFirst)));
+            if (nextFirst != first) {
+                first = nextFirst;
+                hover = -1;
+                hoverMusicCard = false;
+                PresentFrame();
+            }
+        }
+        if (Cursor != Cursors.Default) Cursor = Cursors.Default;
+    }
+
     protected override void OnMouseDown(MouseEventArgs e) {
         Activate(); Focus();
         DismissPictureZoom();
@@ -1655,6 +1798,8 @@ sealed partial class Shelf : Form
         if (e.Button == MouseButtons.Right) { MenuAt(e.Location, i); return; }
         if (e.Button != MouseButtons.Left) return;
         start = ClientToScreenPoint(e.Location);
+        if (HandleScrollMouseDown(e.Location)) return;
+        hoverScrollbar = false;
         if (expanded && !animation.Enabled && !RailHit(e.Location) && HasMusic && body.Contains(e.Location)) {
             Rectangle musicRect = CardRect(0);
             if (musicRect.Contains(e.Location) && TryHandleMusicClick(e.Location, musicRect)) {
@@ -1677,6 +1822,10 @@ sealed partial class Shelf : Form
         Point pt = ClientToScreenPoint(e.Location);
         if (mode == Mode.Moving) {
             MoveFollowingPointer(pt);
+            return;
+        }
+        if (mode == Mode.Scroll) {
+            HandleScrollDragMove(e.Location);
             return;
         }
         if (Math.Abs(start.X - pt.X) + Math.Abs(start.Y - pt.Y) > 6 && e.Button == MouseButtons.Left) {
@@ -1765,18 +1914,32 @@ sealed partial class Shelf : Form
             }
         }
         int i = Hit(e.Location);
-        bool overMusic = expanded && !animation.Enabled && HasMusic && body.Contains(e.Location) && CardRect(0).Contains(e.Location);
-        if (i != hover || overMusic || hoverMusicCard) {
+        bool overScroll = mode == Mode.Idle && IsScrollInteractive && ScrollHitRect().Contains(e.Location);
+        bool overMusic = !overScroll && expanded && !animation.Enabled && HasMusic && body.Contains(e.Location) && CardRect(0).Contains(e.Location);
+        if (i != hover || overMusic || hoverMusicCard || overScroll != hoverScrollbar) {
             hover = i;
             hoverMusicCard = overMusic;
+            hoverScrollbar = overScroll;
             PresentFrame();
         }
         SyncHotkeys();
-        Cursor nextCursor = RailHit(e.Location) ? Cursors.SizeAll : (i >= 0 ? Cursors.Hand : Cursors.Default);
+        Cursor nextCursor = CursorForPoint(e.Location, i, overScroll);
         if (Cursor != nextCursor) Cursor = nextCursor;
     }
 
     protected override void OnMouseUp(MouseEventArgs e) {
+        if (mode == Mode.Scroll) {
+            mode = Mode.Idle;
+            if (Capture) Capture = false;
+            hoverScrollbar = IsScrollInteractive && ScrollHitRect().Contains(e.Location);
+            hover = Hit(e.Location);
+            hoverMusicCard = !hoverScrollbar && expanded && !animation.Enabled && HasMusic && body.Contains(e.Location) && CardRect(0).Contains(e.Location);
+            PresentFrame();
+            SyncHotkeys();
+            Cursor nextCursor = CursorForPoint(e.Location, hover, hoverScrollbar);
+            if (Cursor != nextCursor) Cursor = nextCursor;
+            return;
+        }
         if (mode == Mode.Moving) {
             Rectangle liveBounds = LiveBounds();
             try { File.WriteAllLines(settings, new[] { ((int)edge).ToString(), ((int)Math.Round(fraction * 10000)).ToString(), Screen.FromRectangle(liveBounds).DeviceName }); }
@@ -1790,7 +1953,10 @@ sealed partial class Shelf : Form
     }
 
     protected override void OnMouseCaptureChanged(EventArgs e) {
-        if (!Capture && MouseButtons != MouseButtons.None && mode != Mode.Export) {
+        if (!Capture && mode == Mode.Scroll) {
+            CancelScrollDrag(true);
+            SyncHotkeys();
+        } else if (!Capture && MouseButtons != MouseButtons.None && mode != Mode.Export) {
             hasGrabOffset = false;
             mode = Mode.Idle;
         }
@@ -1919,7 +2085,10 @@ sealed partial class Shelf : Form
     }
 
     protected override void OnMouseWheel(MouseEventArgs e) {
-        Expand(true);
+        var handled = e as HandledMouseEventArgs;
+        if (handled != null) handled.Handled = true;
+        if (expanded) Expand(true);
+
         int fileIndex;
         Rectangle cardRect;
         bool overPictureIcon = TryHitPictureIcon(e.Location, out fileIndex, out cardRect);
@@ -1935,11 +2104,6 @@ sealed partial class Shelf : Form
         }
 
         zoomWheelDelta = 0;
-        wheel += e.Delta;
-        int maxFirst = Math.Max(0, FileCount - FileSlots);
-        first = Math.Max(0, Math.Min(maxFirst, first - wheel / 120));
-        wheel %= 120; hover = Hit(e.Location); PresentFrame();
-        SyncHotkeys();
     }
 
     static bool IsFreshKeyDown(Message m) {
@@ -1949,6 +2113,11 @@ sealed partial class Shelf : Form
 
     protected override bool ProcessCmdKey(ref Message m, Keys keys) {
         if (keys == Keys.Escape) {
+            if (mode == Mode.Scroll) {
+                CancelScrollDrag(true);
+                SyncHotkeys();
+                return true;
+            }
             if (pictureZoom != null && pictureZoom.IsOpen) {
                 DismissPictureZoom();
                 return true;

@@ -439,6 +439,145 @@ sealed partial class Shelf
         }
 
         g.Restore(state);
+
+        DrawScrollbar(g, ease);
+    }
+
+    const int ScrollBarThickness = 4;
+    const int ScrollBarEndMargin = 28;
+    const int ScrollBarHitEndPad = 4;
+    const int ScrollBarMinThumbLength = 24;
+
+    bool HasScrollOverflow
+    {
+        get { return FileCount > FileSlots && FileSlots > 0; }
+    }
+
+    bool IsScrollInteractive
+    {
+        get { return expanded && !animation.Enabled && openness >= 0.999 && HasScrollOverflow && !dragStrip.IsEmpty; }
+    }
+
+    void ComputeScrollGeometry(out Rectangle trackRect, out Rectangle thumbRect, out Rectangle hitRect)
+    {
+        trackRect = Rectangle.Empty;
+        thumbRect = Rectangle.Empty;
+        hitRect = Rectangle.Empty;
+
+        if (!HasScrollOverflow || dragStrip.IsEmpty)
+            return;
+
+        bool vertical = Vertical;
+        int longLen = vertical ? dragStrip.Height : dragStrip.Width;
+        int shortLen = vertical ? dragStrip.Width : dragStrip.Height;
+        if (longLen <= 0 || shortLen < ScrollBarThickness)
+            return;
+
+        int margin = Math.Min(ScrollBarEndMargin, Math.Max(8, longLen / 8));
+        int trackLen = longLen - margin * 2;
+        if (trackLen < 12)
+        {
+            margin = Math.Max(4, longLen / 10);
+            trackLen = longLen - margin * 2;
+            if (trackLen < 8)
+                return;
+        }
+
+        int totalFiles = FileCount;
+        int visibleFiles = FileSlots;
+        int maxFirst = Math.Max(1, totalFiles - visibleFiles);
+        int clampedFirst = Math.Max(0, Math.Min(maxFirst, first));
+
+        int minThumb = Math.Min(trackLen, ScrollBarMinThumbLength);
+        int thumbLen = (int)Math.Round(trackLen * ((double)visibleFiles / totalFiles));
+        if (thumbLen < minThumb) thumbLen = minThumb;
+        if (thumbLen > trackLen) thumbLen = trackLen;
+
+        int travel = trackLen - thumbLen;
+        int thumbOffset = travel > 0 ? (int)Math.Round(travel * ((double)clampedFirst / maxFirst)) : 0;
+
+        int hitPad = Math.Min(ScrollBarHitEndPad, margin);
+        if (vertical)
+        {
+            int trackX = dragStrip.X + (dragStrip.Width - ScrollBarThickness) / 2;
+            int trackY = dragStrip.Y + margin;
+            trackRect = new Rectangle(trackX, trackY, ScrollBarThickness, trackLen);
+            thumbRect = new Rectangle(trackX, trackY + thumbOffset, ScrollBarThickness, thumbLen);
+            hitRect = new Rectangle(
+                dragStrip.X,
+                trackY - hitPad,
+                dragStrip.Width,
+                trackLen + hitPad * 2);
+        }
+        else
+        {
+            int trackX = dragStrip.X + margin;
+            int trackY = dragStrip.Y + (dragStrip.Height - ScrollBarThickness) / 2;
+            trackRect = new Rectangle(trackX, trackY, trackLen, ScrollBarThickness);
+            thumbRect = new Rectangle(trackX + thumbOffset, trackY, thumbLen, ScrollBarThickness);
+            hitRect = new Rectangle(
+                trackX - hitPad,
+                dragStrip.Y,
+                trackLen + hitPad * 2,
+                dragStrip.Height);
+        }
+    }
+
+    internal Rectangle ScrollTrackRect()
+    {
+        if (!IsScrollInteractive) return Rectangle.Empty;
+        Rectangle track, thumb, hit;
+        ComputeScrollGeometry(out track, out thumb, out hit);
+        return track;
+    }
+
+    internal Rectangle ScrollThumbRect()
+    {
+        if (!IsScrollInteractive) return Rectangle.Empty;
+        Rectangle track, thumb, hit;
+        ComputeScrollGeometry(out track, out thumb, out hit);
+        return thumb;
+    }
+
+    Rectangle ScrollHitRect()
+    {
+        if (!IsScrollInteractive) return Rectangle.Empty;
+        Rectangle track, thumb, hit;
+        ComputeScrollGeometry(out track, out thumb, out hit);
+        return hit;
+    }
+
+    void DrawScrollbar(Graphics g, double ease)
+    {
+        if (!HasScrollOverflow || dragStrip.IsEmpty || ease <= 0.001)
+            return;
+
+        Rectangle trackRect, thumbRect, hitRect;
+        ComputeScrollGeometry(out trackRect, out thumbRect, out hitRect);
+        if (trackRect.IsEmpty || thumbRect.IsEmpty)
+            return;
+
+        bool active = mode == Mode.Scroll;
+        bool hot = active || (hoverScrollbar && IsScrollInteractive && !dropping && !modal && !menu.Visible);
+        int trackBaseAlpha = active ? 60 : (hot ? 52 : 28);
+        int thumbBaseAlpha = active ? 216 : (hot ? 176 : 96);
+        int trackAlpha = Math.Max(0, Math.Min(255, (int)Math.Round(trackBaseAlpha * ease)));
+        int thumbAlpha = Math.Max(0, Math.Min(255, (int)Math.Round(thumbBaseAlpha * ease)));
+        float radius = ScrollBarThickness * 0.5f;
+
+        if (trackAlpha > 0)
+        {
+            using (var trackPath = MakeRoundedRect(new RectangleF(trackRect.X, trackRect.Y, trackRect.Width, trackRect.Height), radius))
+            using (var trackBrush = new SolidBrush(Color.FromArgb(trackAlpha, 255, 255, 255)))
+                g.FillPath(trackBrush, trackPath);
+        }
+
+        if (thumbAlpha > 0)
+        {
+            using (var thumbPath = MakeRoundedRect(new RectangleF(thumbRect.X, thumbRect.Y, thumbRect.Width, thumbRect.Height), radius))
+            using (var thumbBrush = new SolidBrush(Color.FromArgb(thumbAlpha, 255, 255, 255)))
+                g.FillPath(thumbBrush, thumbPath);
+        }
     }
 
     void DrawCard(Graphics g, Rectangle rect, FileSystemInfo item, bool isHover, bool isSelected)

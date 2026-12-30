@@ -1,6 +1,6 @@
 # File Bank
 
-A small black shelf for the edge of your Windows desktop. Drag the bar along an edge or leave it wrapped around a corner. When the shelf is open, drag its black margin to move it. The shelf shrinks as you drag. Hover to browse colored icons on a black panel and scroll to see more.
+A small black shelf for the edge of your Windows desktop. Drag the bar along an edge or leave it wrapped around a corner. When the shelf is open, drag its black margin to move it. The shelf shrinks as you drag. Hover to browse colored icons on a black panel and use the scrollbar to see more.
 
 ## Build and run
 
@@ -18,14 +18,14 @@ To check that icons stay anchored as the panel opens, run `..\perf\reveal.ps1 -E
 
 ## Apple Music
 
-Play a track in the Apple Music app for Windows. When Apple Music shares a track with Windows, the straight edge bar shows album art and animated bars. Hover to see the title, artist, and playback controls. Click the progress bar to seek when the track supports it. Scroll to browse files while the player stays in place. When the session ends, the shelf returns to files only.
+Play a track in the Apple Music app for Windows. When Apple Music shares a track with Windows, the straight edge bar shows album art and animated bars. Hover to see the title, artist, and playback controls. Click the progress bar to seek when the track supports it. The player stays in place while you browse files. When the session ends, the shelf returns to files only.
 
 ## Using the shelf
 
 - Drop files or folders on the bar, or hover over it and press **Ctrl+V**. Paste a screenshot or copied picture to save a PNG, or paste text to save a snippet with a preview. Pictures copied as files from Explorer keep their original format. You can also right-click the shelf to paste.
 - Drag a snippet up to 32 MiB or a readable .txt file up to 1 MiB into an editor to insert plain text. Hold Shift as you start dragging a .txt file to upload it or copy it to the Desktop. Larger or unsupported .txt files drag as files by default. If an editor blocks text drops, right-click a snippet to copy its text and paste it into the editor.
 - Hover over a card and press Delete to remove it immediately from the bank. Any original file outside the bank stays untouched.
-- Scroll up over a picture thumbnail to enlarge it. Scroll down to zoom out, or move the pointer away to dismiss the preview. Scroll over filenames or the black margin to browse the bank.
+- Scroll up over a picture thumbnail to enlarge it. Scroll down to zoom out, or move the pointer away to dismiss the preview. The wheel only controls picture zoom. When more items are available, drag the slim scrollbar or click along its track to browse them.
 - When you drag an icon to empty Desktop space, File Bank clears the entry only after the copy finishes. The original source stays untouched. Use **Ctrl+C** to keep the entry when copying out.
 - Drop onto empty Desktop space to place the icon near the pointer. Windows grid and auto-arrange settings can affect its final position. File Bank keeps both copies when names match. For example, a second `Report.pdf` becomes `Report (2).pdf`. This behavior applies only to drags from File Bank.
 - Double-click to locate a saved copy. Right-click for more options or to exit.
