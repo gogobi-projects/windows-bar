@@ -46,8 +46,8 @@ sealed partial class Shelf : Form
     const int ProgrammaticExpandLingerMs = 450;
     const int CompactMusicTimerMs = 75;
     const int ExpandedMusicTimerMs = 1000;
-    const int ChatPanelWidth = 400;
-    const int ChatPanelHeight = 580;
+    const int ChatPanelWidth = 342;
+    const int ChatPanelHeight = 230;
     const int ChatPanelGap = 8;
     const int ChatPanelMargin = 8;
 
@@ -354,6 +354,14 @@ sealed partial class Shelf : Form
     internal bool? simulatedMusicAvailable = null;
     internal bool? simulatedMusicPlaying = null;
     internal Func<Point, Rectangle, bool> musicClickHook = null;
+    internal static bool disableRealCodexWatcher =
+        string.Equals(Environment.GetEnvironmentVariable("FILEBANK_NO_REAL_CODEX_WATCHER"), "1", StringComparison.Ordinal);
+    internal static Func<Action, IDisposable> codexWatcherFactory = null;
+    IDisposable codexWatcher;
+    CompletionBubble completionBubble;
+    bool codexNotificationsEnabled = true;
+    readonly string notificationSettings;
+    int codexCompletionQueued;
     internal Func<Form> chatPanelFactory = null;
     internal Form chatPanel;
     Form wiredChatPanel;
@@ -430,8 +438,19 @@ sealed partial class Shelf : Form
     internal Shelf(string root) {
         Directory.CreateDirectory(root);
         settings = Path.Combine(root, "dock.txt");
+        notificationSettings = Path.Combine(root, "notifications.txt");
         bank = new Bank(Path.Combine(root, "Files"));
         files = bank.Load();
+        if (File.Exists(notificationSettings)) {
+            try {
+                string notifyVal = File.ReadAllText(notificationSettings).Trim();
+                if (string.Equals(notifyVal, "0", StringComparison.Ordinal) ||
+                    string.Equals(notifyVal, "false", StringComparison.OrdinalIgnoreCase)) {
+                    codexNotificationsEnabled = false;
+                }
+            } catch (Exception) {
+            }
+        }
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
         Text = "File Bank";
@@ -527,6 +546,18 @@ sealed partial class Shelf : Form
                 cp.Dispose();
             }
         }
+        if (codexWatcher != null) {
+            var w = codexWatcher;
+            codexWatcher = null;
+            try { w.Dispose(); } catch (Exception) { }
+        }
+        if (completionBubble != null) {
+            var b = completionBubble;
+            completionBubble = null;
+            if (!b.IsDisposed) {
+                b.Dispose();
+            }
+        }
         if (music != null) {
             var m = music;
             music = null;
@@ -546,6 +577,101 @@ sealed partial class Shelf : Form
     protected override void OnHandleCreated(EventArgs e) {
         base.OnHandleCreated(e);
         EnsureMusicInitialized();
+        EnsureCodexWatcherInitialized();
+    }
+
+    void EnsureCodexWatcherInitialized() {
+        if (codexWatcher != null || uiResourcesDisposed || IsDisposed || Disposing)
+            return;
+        if (codexWatcherFactory != null) {
+            codexWatcher = codexWatcherFactory(OnCodexCompletedFromWatcher);
+            return;
+        }
+        if (disableRealCodexWatcher)
+            return;
+        codexWatcher = new CodexCompletionWatcher(OnCodexCompletedFromWatcher);
+    }
+
+    void OnCodexCompletedFromWatcher() {
+        if (uiResourcesDisposed || IsDisposed || Disposing || !IsHandleCreated)
+            return;
+        if (System.Threading.Interlocked.CompareExchange(ref codexCompletionQueued, 1, 0) != 0)
+            return;
+        try {
+            BeginInvoke((Action)HandleCodexCompletionOnUi);
+        } catch (ObjectDisposedException) {
+            System.Threading.Interlocked.Exchange(ref codexCompletionQueued, 0);
+        } catch (InvalidOperationException) {
+            System.Threading.Interlocked.Exchange(ref codexCompletionQueued, 0);
+        }
+    }
+
+    void HandleCodexCompletionOnUi() {
+        System.Threading.Interlocked.Exchange(ref codexCompletionQueued, 0);
+        if (uiResourcesDisposed || IsDisposed || Disposing)
+            return;
+        if (ChatVisible) {
+            RefreshVisibleUsagePanel();
+        }
+        if (codexNotificationsEnabled) {
+            ShowCompletionBubble();
+        }
+    }
+
+    void RefreshVisibleUsagePanel() {
+        if (!ChatVisible) return;
+        var usagePanel = chatPanel as ChatPanel;
+        if (usagePanel != null) {
+            usagePanel.RefreshUsage();
+            return;
+        }
+        var refreshMethod = chatPanel.GetType().GetMethod("RefreshUsage", Type.EmptyTypes);
+        if (refreshMethod != null) {
+            refreshMethod.Invoke(chatPanel, null);
+        }
+    }
+
+    CompletionBubble EnsureCompletionBubble() {
+        if (uiResourcesDisposed || IsDisposed || Disposing) return null;
+        if (completionBubble == null || completionBubble.IsDisposed) {
+            completionBubble = new CompletionBubble();
+        }
+        return completionBubble;
+    }
+
+    CompletionBubble.AnchorEdge ToBubbleAnchorEdge() {
+        switch (edge) {
+            case Edge.Left: return CompletionBubble.AnchorEdge.Left;
+            case Edge.Top: return CompletionBubble.AnchorEdge.Top;
+            case Edge.Bottom: return CompletionBubble.AnchorEdge.Bottom;
+            default: return CompletionBubble.AnchorEdge.Right;
+        }
+    }
+
+    Rectangle CurrentAvoidRectForBubble() {
+        return ChatVisible ? chatPanel.Bounds : Rectangle.Empty;
+    }
+
+    void ShowCompletionBubble() {
+        CompletionBubble bubble = EnsureCompletionBubble();
+        if (bubble == null || bubble.IsDisposed) return;
+        bubble.Notify(ToBubbleAnchorEdge(), LiveBounds(), area, CurrentAvoidRectForBubble());
+    }
+
+    void UpdateCompletionBubblePosition() {
+        if (completionBubble == null || completionBubble.IsDisposed || !completionBubble.IsActive) return;
+        completionBubble.UpdateAnchor(ToBubbleAnchorEdge(), LiveBounds(), area, CurrentAvoidRectForBubble());
+    }
+
+    void SetCodexNotificationsEnabled(bool enabled) {
+        codexNotificationsEnabled = enabled;
+        if (!enabled && completionBubble != null && !completionBubble.IsDisposed) {
+            completionBubble.DismissImmediate();
+        }
+        try {
+            File.WriteAllText(notificationSettings, enabled ? "1" : "0");
+        } catch (Exception) {
+        }
     }
 
     void EnsureMusicInitialized() {
@@ -610,6 +736,7 @@ sealed partial class Shelf : Form
     void SyncMusicTimer() {
         if (ChatVisible && !positioningChatPanel)
             PositionChatPanel();
+        UpdateCompletionBubblePosition();
         int desired = DesiredMusicTimerIntervalMs();
         if (desired <= 0) {
             if (musicTimer.Enabled) musicTimer.Stop();
@@ -1635,7 +1762,11 @@ sealed partial class Shelf : Form
             });
             menu.Items.Add(restoreMenu);
         }
-        menu.Items.Add(ChatVisible ? "Hide Mini Codex" : "Mini Codex", null, (s, e) => ToggleChat());
+        menu.Items.Add(ChatVisible ? "Hide Usage monitor" : "Usage monitor", null, (s, e) => ToggleChat());
+        var notifyItem = new ToolStripMenuItem("Codex notifications");
+        notifyItem.Checked = codexNotificationsEnabled;
+        notifyItem.Click += (s, e) => SetCodexNotificationsEnabled(!codexNotificationsEnabled);
+        menu.Items.Add(notifyItem);
         menu.Items.Add("Exit File Bank", null, (s, e) => Close());
     }
 
@@ -2441,6 +2572,7 @@ sealed partial class Shelf : Form
         UnregisterAllHotkeys();
         SyncHotkeys();
         SyncMusicTimer();
+        UpdateCompletionBubblePosition();
     }
 
     void HideChatPanel() {
@@ -2483,5 +2615,6 @@ sealed partial class Shelf : Form
         }
         SyncHotkeys();
         SyncMusicTimer();
+        UpdateCompletionBubblePosition();
     }
 }

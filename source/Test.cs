@@ -12,6 +12,7 @@ using System.Windows.Forms;
 class Test {
     const int QS_ALLINPUT = 0x04FF;
     const int GWL_EXSTYLE = -20;
+    const int WS_EX_TOPMOST = 0x00000008;
     const int WS_EX_LAYERED = 0x00080000;
     const int WS_EX_TRANSPARENT = 0x00000020;
     const int WS_EX_TOOLWINDOW = 0x00000080;
@@ -52,6 +53,12 @@ class Test {
     [DllImport("user32.dll")]
     static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
+    [DllImport("user32.dll")]
+    static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    static extern IntPtr GetFocus();
+
     [DllImport("user32.dll", SetLastError = true)]
     static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
 
@@ -62,19 +69,25 @@ class Test {
         protected override bool ShowWithoutActivation { get { return true; } }
     }
 
-    sealed class FakeMiniCodexForm : Form {
+    sealed class FakeUsageMonitorForm : Form {
         public readonly TextBox InputBox = new TextBox();
         public int ShownCount;
         public int HiddenCount;
+        public int RefreshUsageCount;
         bool hasShownOnce;
 
-        public FakeMiniCodexForm() {
+        public FakeUsageMonitorForm() {
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             ShowInTaskbar = false;
-            Size = new Size(340, 440);
+            Size = new Size(342, 230);
+            Text = "Usage";
             InputBox.Dock = DockStyle.Bottom;
             Controls.Add(InputBox);
+        }
+
+        public void RefreshUsage() {
+            RefreshUsageCount++;
         }
 
         protected override void OnVisibleChanged(EventArgs e) {
@@ -85,6 +98,29 @@ class Test {
             } else if (hasShownOnce) {
                 HiddenCount++;
             }
+        }
+    }
+
+    sealed class FakeCodexCompletionWatcher : IDisposable {
+        public Action Callback;
+        public bool Disposed;
+
+        public FakeCodexCompletionWatcher(Action callback) {
+            Callback = callback;
+        }
+
+        public void FireFromBackgroundThread() {
+            var thread = new System.Threading.Thread(delegate() {
+                if (!Disposed && Callback != null)
+                    Callback();
+            });
+            thread.IsBackground = true;
+            thread.Start();
+            thread.Join(2000);
+        }
+
+        public void Dispose() {
+            Disposed = true;
         }
     }
 
@@ -105,6 +141,10 @@ class Test {
     static Form GetZoomForm() { return Get("pictureZoom") as Form; }
     static object ZoomProp(Form z, string name) { return z.GetType().GetProperty(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public).GetValue(z, null); }
     static void ZoomRun(Form z, string name, params object[] args) { z.GetType().GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public).Invoke(z, args); }
+    static Form GetBubbleForm() { return Get("completionBubble") as Form; }
+    static object BubbleProp(Form b, string name) { return b.GetType().GetProperty(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public).GetValue(b, null); }
+    static object BubbleField(Form b, string name) { return b.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public).GetValue(b); }
+    static void SetBubbleField(Form b, string name, object value) { b.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public).SetValue(b, value); }
 
     static Rectangle ScrollTrack() {
         MethodInfo m = t.GetMethod("ScrollTrackRect", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
@@ -492,9 +532,13 @@ class Test {
         Environment.SetEnvironmentVariable("FILEBANK_NO_REAL_MUSIC", "1");
         FieldInfo disableMusicField = t.GetField("disableRealMusic", BindingFlags.Static | BindingFlags.NonPublic);
         if (disableMusicField != null) disableMusicField.SetValue(null, true);
+        Environment.SetEnvironmentVariable("FILEBANK_NO_REAL_CODEX_WATCHER", "1");
+        FieldInfo disableWatcherField = t.GetField("disableRealCodexWatcher", BindingFlags.Static | BindingFlags.NonPublic);
+        if (disableWatcherField != null) disableWatcherField.SetValue(null, true);
         string root = Path.GetFullPath(@"work\ui" + Guid.NewGuid().ToString("N"));
         Open(root);
         Check(Get("music") == null, "Tests isolated from real Apple Music");
+        Check(Get("codexWatcher") == null, "Tests isolated from real Codex completion watcher");
         Rectangle a = Screen.PrimaryScreen.WorkingArea;
         Rectangle lb = LiveBounds();
         Console.WriteLine(lb);
@@ -1509,7 +1553,8 @@ class Test {
 
         RunMusicSimulationTests(a);
         RunScrollbarTests(a);
-        RunMiniCodexTests(a);
+        RunUsageMonitorTests(a);
+        RunCompletionNotificationTests(a);
     }
 
     static void RunMusicSimulationTests(Rectangle a) {
@@ -1948,14 +1993,14 @@ class Test {
         }
     }
 
-    static void AssertFakeMiniCodexOnly(Form panel, List<FakeMiniCodexForm> created, string label) {
+    static void AssertFakeUsageMonitorOnly(Form panel, List<FakeUsageMonitorForm> created, string label) {
         if (panel == null) return;
-        Check(panel is FakeMiniCodexForm && panel.GetType().Name != "ChatPanel" && created.Contains((FakeMiniCodexForm)panel),
-            label + " uses injected FakeMiniCodexForm (real ChatPanel never loaded)");
+        Check(panel is FakeUsageMonitorForm && panel.GetType().Name != "ChatPanel" && created.Contains((FakeUsageMonitorForm)panel),
+            label + " uses injected FakeUsageMonitorForm (real ChatPanel never loaded)");
     }
 
-    static void RunMiniCodexTests(Rectangle a) {
-        string codexRoot = Path.GetFullPath(@"work\minicodex" + Guid.NewGuid().ToString("N"));
+    static void RunUsageMonitorTests(Rectangle a) {
+        string codexRoot = Path.GetFullPath(@"work\usagemon" + Guid.NewGuid().ToString("N"));
         string srcDir = Directory.CreateDirectory(Path.Combine(codexRoot, "src")).FullName;
         string txt1 = Path.Combine(srcDir, "alpha.txt");
         string txt2 = Path.Combine(srcDir, "bravo.txt");
@@ -1967,7 +2012,7 @@ class Test {
         File.WriteAllText(txt3, "Delta overflow content");
 
         int factoryCalls = 0;
-        var createdPanels = new List<FakeMiniCodexForm>();
+        var createdPanels = new List<FakeUsageMonitorForm>();
         Point virtualCursor = Point.Empty;
 
         Open(codexRoot);
@@ -1979,40 +2024,40 @@ class Test {
 
             SetAny("chatPanelFactory", (Func<Form>)(() => {
                 factoryCalls++;
-                var form = new FakeMiniCodexForm();
+                var form = new FakeUsageMonitorForm();
                 createdPanels.Add(form);
                 return form;
             }));
             Set("cursorPositionProvider", (Func<Point>)(() => virtualCursor));
 
             Check(GetAny("chatPanel") == null && !BoolProp("ChatVisible") && factoryCalls == 0,
-                "Mini Codex starts lazy-uncreated and hidden");
+                "Usage monitor starts lazy-uncreated and hidden");
 
-            // 1) ToggleChat(), working area fit, linger immunity, Hide(), and instance reuse
+            // 1) ToggleChat(), 342x230 bounds, working area fit, linger immunity, Hide(), and instance reuse
             Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
             RunAny("ToggleChat");
             Application.DoEvents();
             Form panel = GetAny("chatPanel") as Form;
-            AssertFakeMiniCodexOnly(panel, createdPanels, "First ToggleChat");
+            AssertFakeUsageMonitorOnly(panel, createdPanels, "First ToggleChat");
             Check(factoryCalls == 1 && createdPanels.Count == 1, "chatPanelFactory invoked once");
-            Check(BoolProp("ChatVisible") && panel != null && panel.Visible, "ToggleChat opens Mini Codex panel");
+            Check(BoolProp("ChatVisible") && panel != null && panel.Visible, "ToggleChat opens Usage monitor panel");
             Rectangle panelRect = LiveFormBounds(panel);
-            Check(panelRect.Width > 0 && panelRect.Height > 0 && a.Contains(panelRect),
-                "Mini Codex panel opens inside working area (" + panelRect + ")");
+            Check(panelRect.Width == Math.Min(342, a.Width) && panelRect.Height == Math.Min(230, a.Height) && a.Contains(panelRect),
+                "Usage monitor opens at 342x230 inside working area (" + panelRect + ")");
 
             Pump(550);
             Check(BoolProp("ChatVisible") && panel.Visible,
-                "Mini Codex stays visible past shelf linger timer");
+                "Usage monitor stays visible past shelf linger timer");
 
             RunAny("ToggleChat");
             Application.DoEvents();
             Check(!BoolProp("ChatVisible") && !panel.Visible && !panel.IsDisposed && factoryCalls == 1,
-                "Second ToggleChat hides Mini Codex via Hide() without disposing");
+                "Second ToggleChat hides Usage monitor via Hide() without disposing");
 
             RunAny("ToggleChat");
             Application.DoEvents();
             Check(BoolProp("ChatVisible") && panel.Visible && ReferenceEquals(GetAny("chatPanel"), createdPanels[0]) && factoryCalls == 1,
-                "Third ToggleChat reuses same FakeMiniCodexForm instance");
+                "Third ToggleChat reuses same FakeUsageMonitorForm instance");
 
             // Direct Hide() on panel syncs ChatVisible and reopens on first toggle
             panel.Hide();
@@ -2025,9 +2070,9 @@ class Test {
                 "ToggleChat reopens immediately after direct Hide() reusing same panel");
             RunAny("ToggleChat");
             Application.DoEvents();
-            Check(!BoolProp("ChatVisible") && !panel.Visible, "Mini Codex closed before handle tests");
+            Check(!BoolProp("ChatVisible") && !panel.Visible, "Usage monitor closed before handle tests");
 
-            // 2) Double-click bare handle (collapsed, mid-expansion, expanded) toggles Mini Codex
+            // 2) Double-click bare handle (collapsed, mid-expansion, expanded) toggles Usage monitor
             Run("Expand", false);
             PumpUntil(() => !AnimEnabled() && (double)Get("openness") == 0.0, 500);
             Point bareCollapsedCenter = RectCenter(LiveBounds());
@@ -2035,18 +2080,18 @@ class Test {
 
             SendSingleClickScreen(bareCollapsedCenter);
             Check(!BoolProp("ChatVisible") && !panel.Visible && factoryCalls == 1,
-                "Single-click bare handle does not open Mini Codex");
+                "Single-click bare handle does not open Usage monitor");
             Run("Expand", false);
             PumpUntil(() => !AnimEnabled() && (double)Get("openness") == 0.0, 500);
 
             SendDoubleClickScreen(bareCollapsedCenter);
-            AssertFakeMiniCodexOnly(GetAny("chatPanel") as Form, createdPanels, "Bare collapsed handle double-click");
+            AssertFakeUsageMonitorOnly(GetAny("chatPanel") as Form, createdPanels, "Bare collapsed handle double-click");
             Check(BoolProp("ChatVisible") && panel.Visible && factoryCalls == 1,
-                "Double-click bare collapsed handle opens Mini Codex");
+                "Double-click bare collapsed handle opens Usage monitor");
 
             SendDoubleClickScreen(bareCollapsedCenter);
             Check(!BoolProp("ChatVisible") && !panel.Visible && !panel.IsDisposed && factoryCalls == 1,
-                "Second double-click on handle hides Mini Codex");
+                "Second double-click on handle hides Usage monitor");
 
             // Mid-expansion double-click on bare handle
             Run("Expand", false);
@@ -2056,16 +2101,16 @@ class Test {
             Check(AnimEnabled(), "Bare handle is mid-expansion before double-click");
             SendDoubleClickScreen(bareCollapsedCenter);
             Check(BoolProp("ChatVisible") && panel.Visible && factoryCalls == 1,
-                "Double-click bare handle mid-expansion opens Mini Codex");
+                "Double-click bare handle mid-expansion opens Usage monitor");
 
-            // Shelf stays collapsed while Mini Codex is open; double-click thin rail closes Mini Codex
+            // Shelf stays collapsed while Usage monitor is open; double-click thin rail closes Usage monitor
             Run("Expand", true);
             PumpUntil(() => !AnimEnabled(), 500);
             Check(!(bool)Get("expanded") && (double)Get("openness") == 0.0,
-                "Shelf stays collapsed while Mini Codex is open");
+                "Shelf stays collapsed while Usage monitor is open");
             SendDoubleClickScreen(bareCollapsedCenter);
             Check(!BoolProp("ChatVisible") && !panel.Visible,
-                "Double-click thin rail hides Mini Codex");
+                "Double-click thin rail hides Usage monitor");
 
             // 3) Panel stays within working area across all 4 edges and 4 corners
             Point[] edgeAndCornerPts = {
@@ -2085,15 +2130,15 @@ class Test {
                 RunAny("ToggleChat");
                 Pump(40);
                 Rectangle pb = LiveFormBounds(panel);
-                Check(BoolProp("ChatVisible") && panel.Visible && pb.Width > 0 && pb.Height > 0 && a.Contains(pb),
-                    "Mini Codex fits inside working area at dock point " + i + " (" + pb + ")");
+                Check(BoolProp("ChatVisible") && panel.Visible && pb.Width == Math.Min(342, a.Width) && pb.Height == Math.Min(230, a.Height) && a.Contains(pb),
+                    "Usage monitor fits 342x230 inside working area at dock point " + i + " (" + pb + ")");
                 RunAny("ToggleChat");
                 Application.DoEvents();
-                Check(!BoolProp("ChatVisible") && !panel.Visible, "Mini Codex hides at dock point " + i);
+                Check(!BoolProp("ChatVisible") && !panel.Visible, "Usage monitor hides at dock point " + i);
             }
-            Check(factoryCalls == 1, "Same FakeMiniCodexForm reused across all edges and corners");
+            Check(factoryCalls == 1, "Same FakeUsageMonitorForm reused across all edges and corners");
 
-            // 4) Regular file input never triggers Mini Codex & preserves bank contents
+            // 4) Regular file input never triggers Usage monitor & preserves bank contents
             Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
             Run("Expand", false);
             PumpUntil(() => !AnimEnabled(), 500);
@@ -2106,10 +2151,10 @@ class Test {
             Run("OnDragDrop", dropThree);
             PumpUntil(() => ((FileSystemInfo[])Get("files")).Length == 3, 3000);
             Check(!BoolProp("ChatVisible") && !panel.Visible && factoryCalls == 1,
-                "Drag-and-drop file import does not trigger Mini Codex");
+                "Drag-and-drop file import does not trigger Usage monitor");
 
             Dictionary<string, string> expectedBank = SnapshotBankContents();
-            Check(expectedBank.Count == 3, "Mini Codex test bank holds 3 imported items");
+            Check(expectedBank.Count == 3, "Usage monitor test bank holds 3 imported items");
 
             Run("Expand", true);
             PumpUntil(() => !AnimEnabled(), 500);
@@ -2128,46 +2173,46 @@ class Test {
 
             // Single-click file card + drag initiation (Mode.File)
             SendSingleClickScreen(txtScreen);
-            Check(!BoolProp("ChatVisible") && !panel.Visible, "Single-click on file card does not trigger Mini Codex");
+            Check(!BoolProp("ChatVisible") && !panel.Visible, "Single-click on file card does not trigger Usage monitor");
             Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, txtClient.X, txtClient.Y, 0));
             Check(Get("mode").ToString() == "File", "Regular file card press still enters File mode");
             Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, txtClient.X, txtClient.Y, 0));
-            Check(!BoolProp("ChatVisible") && !panel.Visible, "File press/release does not trigger Mini Codex");
+            Check(!BoolProp("ChatVisible") && !panel.Visible, "File press/release does not trigger Usage monitor");
 
-            // Double-click .fbnote card (safe from Explorer spawn) never triggers Mini Codex
+            // Double-click .fbnote card (safe from Explorer spawn) never triggers Usage monitor
             Rectangle noteCardRect = (Rectangle)Run("CardRect", noteSlot);
             Point noteClient = RectCenter(noteCardRect);
             Point noteScreen = new Point(LiveBounds().X + noteClient.X, LiveBounds().Y + noteClient.Y);
             SendDoubleClickScreen(noteScreen);
-            Check(!BoolProp("ChatVisible") && !panel.Visible, "Double-click on .fbnote file card does not trigger Mini Codex");
+            Check(!BoolProp("ChatVisible") && !panel.Visible, "Double-click on .fbnote file card does not trigger Usage monitor");
 
-            // Wheel on card & margin never triggers Mini Codex
+            // Wheel on card & margin never triggers Usage monitor
             Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, txtClient.X, txtClient.Y, 120));
             Point marginClient = FindExpandedMarginClientPoint();
             Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, marginClient.X, marginClient.Y, -120));
-            Check(!BoolProp("ChatVisible") && !panel.Visible, "Mouse wheel on file or margin does not trigger Mini Codex");
+            Check(!BoolProp("ChatVisible") && !panel.Visible, "Mouse wheel on file or margin does not trigger Usage monitor");
 
-            // Drag handle to move shelf never triggers Mini Codex
+            // Drag handle to move shelf never triggers Usage monitor
             Point handleClient = FindExpandedHandleClientPoint();
             Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, handleClient.X, handleClient.Y, 0));
             Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, handleClient.X, handleClient.Y + 24, 0));
             Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, handleClient.X, handleClient.Y + 24, 0));
             PumpUntil(() => !AnimEnabled(), 400);
-            Check(!BoolProp("ChatVisible") && !panel.Visible, "Dragging handle to move shelf does not trigger Mini Codex");
+            Check(!BoolProp("ChatVisible") && !panel.Visible, "Dragging handle to move shelf does not trigger Usage monitor");
             Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
 
-            // Right-click context menu open/close never triggers Mini Codex
+            // Right-click context menu open/close never triggers Usage monitor
             Run("Expand", true);
             PumpUntil(() => !AnimEnabled(), 500);
             Run("MenuAt", txtClient, txtSlot);
             Application.DoEvents();
             var ctxMenu = (ContextMenuStrip)Get("menu");
-            Check(ctxMenu.Visible && !BoolProp("ChatVisible"), "Opening context menu does not trigger Mini Codex");
+            Check(ctxMenu.Visible && !BoolProp("ChatVisible"), "Opening context menu does not trigger Usage monitor");
             ctxMenu.Close();
             Application.DoEvents();
-            Check(!BoolProp("ChatVisible"), "Closing context menu does not trigger Mini Codex");
+            Check(!BoolProp("ChatVisible"), "Closing context menu does not trigger Usage monitor");
 
-            // Consumed music card click never triggers Mini Codex
+            // Consumed music card click never triggers Usage monitor
             Set("simulatedMusicAvailable", true);
             Set("musicClickHook", (Func<Point, Rectangle, bool>)((pt, rect) => rect.Contains(pt)));
             Run("SyncMusicState");
@@ -2176,12 +2221,12 @@ class Test {
             Point musicCenter = RectCenter((Rectangle)Run("CardRect", 0));
             Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, musicCenter.X, musicCenter.Y, 0));
             Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, musicCenter.X, musicCenter.Y, 0));
-            Check(!BoolProp("ChatVisible") && !panel.Visible, "Consumed music click does not trigger Mini Codex");
+            Check(!BoolProp("ChatVisible") && !panel.Visible, "Consumed music click does not trigger Usage monitor");
             Set("musicClickHook", null);
             Set("simulatedMusicAvailable", false);
             Run("SyncMusicState");
 
-            // Import 4th item to activate scrollbar, then click/drag scrollbar without triggering Mini Codex
+            // Import 4th item to activate scrollbar, then click/drag scrollbar without triggering Usage monitor
             var dropFourth = new DragEventArgs(
                 new DataObject(DataFormats.FileDrop, new[] { txt3 }),
                 0, 0, 0, DragDropEffects.Copy, DragDropEffects.None);
@@ -2189,7 +2234,7 @@ class Test {
             Run("OnDragDrop", dropFourth);
             PumpUntil(() => ((FileSystemInfo[])Get("files")).Length == 4, 3000);
             expectedBank = SnapshotBankContents();
-            Check(expectedBank.Count == 4, "Mini Codex test bank holds 4 items after overflow import");
+            Check(expectedBank.Count == 4, "Usage monitor test bank holds 4 items after overflow import");
 
             Run("Expand", true);
             PumpUntil(() => !AnimEnabled(), 500);
@@ -2202,36 +2247,36 @@ class Test {
             Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, sbEnd.X, sbEnd.Y, 0));
             Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, sbEnd.X, sbEnd.Y, 0));
             Check(!BoolProp("ChatVisible") && !panel.Visible && createdPanels[0].HiddenCount == hiddenBeforeFileInput,
-                "Scrollbar drag does not trigger Mini Codex");
+                "Scrollbar drag does not trigger Usage monitor");
             Set("first", 0);
             Run("PresentFrame");
 
-            // 5) Double-click expanded margin, handle, scrollbar-center strip, and context menu toggle Mini Codex; shelf stays collapsed while open
+            // 5) Double-click expanded margin, handle, scrollbar-center strip, and context menu toggle Usage monitor; shelf stays collapsed while open
             Run("Expand", true);
             PumpUntil(() => !AnimEnabled(), 500);
             marginClient = FindExpandedMarginClientPoint();
             Point marginScreen = new Point(LiveBounds().X + marginClient.X, LiveBounds().Y + marginClient.Y);
             SendDoubleClickScreen(marginScreen);
             Check(BoolProp("ChatVisible") && panel.Visible && factoryCalls == 1,
-                "Double-click expanded margin opens Mini Codex");
+                "Double-click expanded margin opens Usage monitor");
 
-            // While Mini Codex is open, shelf collapses and stays collapsed on Expand/OnMouseEnter
+            // While Usage monitor is open, shelf collapses and stays collapsed on Expand/OnMouseEnter
             Run("Expand", true);
             Run("OnMouseEnter", EventArgs.Empty);
             PumpUntil(() => !AnimEnabled() && (double)Get("openness") == 0.0, 500);
             Rectangle collapsedWhileChat = LiveBounds();
             Check(!(bool)Get("expanded") && collapsedWhileChat.Width == 18 && collapsedWhileChat.Height == 160,
-                "Shelf remains collapsed thin rail while Mini Codex is visible");
+                "Shelf remains collapsed thin rail while Usage monitor is visible");
 
-            // Double-click collapsed thin rail hides Mini Codex and restores normal shelf
+            // Double-click collapsed thin rail hides Usage monitor and restores normal shelf
             SendDoubleClickScreen(RectCenter(collapsedWhileChat));
             Check(!BoolProp("ChatVisible") && !panel.Visible && !panel.IsDisposed,
-                "Double-click collapsed thin rail hides Mini Codex");
+                "Double-click collapsed thin rail hides Usage monitor");
 
-            // Normal shelf restored: expanding works and .fbnote card double-click still does not open Mini Codex
+            // Normal shelf restored: expanding works and .fbnote card double-click still does not open Usage monitor
             Run("Expand", true);
             PumpUntil(() => !AnimEnabled(), 500);
-            Check((bool)Get("expanded") && LiveBounds().Width > 100, "Normal shelf expands again after Mini Codex hidden");
+            Check((bool)Get("expanded") && LiveBounds().Width > 100, "Normal shelf expands again after Usage monitor hidden");
             curFiles = (FileSystemInfo[])Get("files");
             int visibleNoteIdx = -1;
             int firstIdx = (int)Get("first");
@@ -2247,23 +2292,23 @@ class Test {
                 Point openNoteScreen = new Point(LiveBounds().X + openNoteClient.X, LiveBounds().Y + openNoteClient.Y);
                 SendDoubleClickScreen(openNoteScreen);
                 Check(!BoolProp("ChatVisible") && !panel.Visible,
-                    "Double-click .fbnote card after restore does not open Mini Codex");
+                    "Double-click .fbnote card after restore does not open Usage monitor");
             }
 
-            // Double-click expanded handle (outside scrollbar) with files toggles Mini Codex ON and thin rail toggles OFF
+            // Double-click expanded handle (outside scrollbar) with files toggles Usage monitor ON and thin rail toggles OFF
             Run("Expand", true);
             PumpUntil(() => !AnimEnabled(), 500);
             handleClient = FindExpandedHandleClientPoint();
             Point handleScreen = new Point(LiveBounds().X + handleClient.X, LiveBounds().Y + handleClient.Y);
             SendDoubleClickScreen(handleScreen);
             Check(BoolProp("ChatVisible") && panel.Visible && factoryCalls == 1,
-                "Double-click expanded handle with files opens Mini Codex");
+                "Double-click expanded handle with files opens Usage monitor");
             PumpUntil(() => !AnimEnabled() && (double)Get("openness") == 0.0, 500);
             SendDoubleClickScreen(RectCenter(LiveBounds()));
             Check(!BoolProp("ChatVisible") && !panel.Visible,
-                "Second double-click on thin rail hides Mini Codex");
+                "Second double-click on thin rail hides Usage monitor");
 
-            // Double-click original center of bar (overlapping scrollbar at full expansion) opens Mini Codex
+            // Double-click original center of bar (overlapping scrollbar at full expansion) opens Usage monitor
             Run("Expand", true);
             PumpUntil(() => !AnimEnabled(), 500);
             Rectangle sbCenterTrack = ScrollTrack();
@@ -2273,13 +2318,13 @@ class Test {
             Point sbCenterScreen = new Point(LiveBounds().X + sbCenterClient.X, LiveBounds().Y + sbCenterClient.Y);
             SendDoubleClickScreen(sbCenterScreen);
             Check(BoolProp("ChatVisible") && panel.Visible && factoryCalls == 1,
-                "Double-click at scrollbar center of expanded bar opens Mini Codex");
+                "Double-click at scrollbar center of expanded bar opens Usage monitor");
             PumpUntil(() => !AnimEnabled() && (double)Get("openness") == 0.0, 500);
             SendDoubleClickScreen(RectCenter(LiveBounds()));
             Check(!BoolProp("ChatVisible") && !panel.Visible,
-                "Thin rail closes Mini Codex after scrollbar-center double-click");
+                "Thin rail closes Usage monitor after scrollbar-center double-click");
 
-            // Double-click during expansion animation with files toggles Mini Codex
+            // Double-click during expansion animation with files toggles Usage monitor
             Run("Expand", false);
             PumpUntil(() => !AnimEnabled() && (double)Get("openness") == 0.0, 500);
             Point railCenterMid = RectCenter(LiveBounds());
@@ -2288,32 +2333,35 @@ class Test {
             Check(AnimEnabled(), "Shelf with files is mid-expansion before double-click");
             SendDoubleClickScreen(railCenterMid);
             Check(BoolProp("ChatVisible") && panel.Visible && factoryCalls == 1,
-                "Double-click bar during file expansion opens Mini Codex");
+                "Double-click bar during file expansion opens Usage monitor");
             PumpUntil(() => !AnimEnabled() && (double)Get("openness") == 0.0, 500);
             SendDoubleClickScreen(RectCenter(LiveBounds()));
             Check(!BoolProp("ChatVisible") && !panel.Visible,
-                "Thin rail closes Mini Codex after mid-expansion toggle");
+                "Thin rail closes Usage monitor after mid-expansion toggle");
 
-            // Context menu fallback option toggles Mini Codex
+            // Context menu fallback option toggles Usage monitor and includes notifications toggle default ON
             Run("MenuAt", new Point(4, 4), -1);
             Application.DoEvents();
-            var codexMenu = (ContextMenuStrip)Get("menu");
-            ToolStripItem codexMenuItem = null;
-            foreach (ToolStripItem mi in codexMenu.Items) {
-                if (mi.Text != null && mi.Text.IndexOf("Mini Codex", StringComparison.OrdinalIgnoreCase) >= 0) {
-                    codexMenuItem = mi;
-                    break;
+            var usageMenu = (ContextMenuStrip)Get("menu");
+            ToolStripItem usageMenuItem = null;
+            ToolStripMenuItem notifyMenuItem = null;
+            foreach (ToolStripItem mi in usageMenu.Items) {
+                if (mi.Text != null && mi.Text.IndexOf("Usage monitor", StringComparison.OrdinalIgnoreCase) >= 0) {
+                    usageMenuItem = mi;
+                } else if (mi.Text != null && mi.Text.IndexOf("notifications", StringComparison.OrdinalIgnoreCase) >= 0) {
+                    notifyMenuItem = mi as ToolStripMenuItem;
                 }
             }
-            Check(codexMenuItem != null, "Context menu includes Mini Codex fallback item");
-            codexMenuItem.PerformClick();
+            Check(usageMenuItem != null, "Context menu includes Usage monitor item");
+            Check(notifyMenuItem != null && notifyMenuItem.Checked, "Context menu includes notifications toggle defaulted to ON");
+            usageMenuItem.PerformClick();
             Application.DoEvents();
-            Check(BoolProp("ChatVisible") && panel.Visible, "Context menu Mini Codex item opens panel");
+            Check(BoolProp("ChatVisible") && panel.Visible, "Context menu Usage monitor item opens panel");
             RunAny("ToggleChat");
             Application.DoEvents();
             Check(!BoolProp("ChatVisible") && !panel.Visible, "ToggleChat hides panel after context menu open");
 
-            // Expanded shelf across all 4 edges with files keeps Mini Codex inside working area
+            // Expanded shelf across all 4 edges with files keeps Usage monitor inside working area
             Point[] fourEdges = {
                 new Point(a.Left, a.Top + a.Height / 2),
                 new Point(a.Right - 1, a.Top + a.Height / 2),
@@ -2328,14 +2376,14 @@ class Test {
                 Pump(40);
                 Rectangle pb = LiveFormBounds(panel);
                 Check(BoolProp("ChatVisible") && panel.Visible && a.Contains(pb),
-                    "Expanded shelf Mini Codex stays inside working area on edge " + e + " (" + pb + ")");
+                    "Expanded shelf Usage monitor stays inside working area on edge " + e + " (" + pb + ")");
                 RunAny("ToggleChat");
                 Application.DoEvents();
-                Check(!BoolProp("ChatVisible") && !panel.Visible, "Expanded edge " + e + " Mini Codex hidden");
+                Check(!BoolProp("ChatVisible") && !panel.Visible, "Expanded edge " + e + " Usage monitor hidden");
             }
-            VerifyBankContentsUnchanged(expectedBank, "After margin/handle/edge Mini Codex toggles");
+            VerifyBankContentsUnchanged(expectedBank, "After margin/handle/edge Usage monitor toggles");
 
-            // 6) Hotkey isolation when Mini Codex is open
+            // 6) Hotkey isolation when Usage monitor is open
             Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
             Run("Expand", true);
             PumpUntil(() => !AnimEnabled(), 500);
@@ -2359,64 +2407,320 @@ class Test {
                 virtualCursor = new Point(LiveBounds().X + card0Client.X, LiveBounds().Y + card0Client.Y);
                 Run("OnMouseEnter", EventArgs.Empty);
                 Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, card0Client.X, card0Client.Y, 0));
-                Check((int)Get("hover") == 0, "Card 0 hovered before opening Mini Codex");
-                if (canOwnOsDelete) Check(HotkeyRegistered("deleteHotkey"), "Delete hotkey armed before Mini Codex opens");
-                if (canOwnOsPaste) Check(HotkeyRegistered("pasteHotkey"), "Paste hotkey armed before Mini Codex opens");
+                Check((int)Get("hover") == 0, "Card 0 hovered before opening Usage monitor");
+                if (canOwnOsDelete) Check(HotkeyRegistered("deleteHotkey"), "Delete hotkey armed before Usage monitor opens");
+                if (canOwnOsPaste) Check(HotkeyRegistered("pasteHotkey"), "Paste hotkey armed before Usage monitor opens");
 
                 RunAny("ToggleChat");
                 Application.DoEvents();
-                var fakePanel = (FakeMiniCodexForm)panel;
+                var fakePanel = (FakeUsageMonitorForm)panel;
                 fakePanel.Activate();
                 fakePanel.InputBox.Focus();
                 Application.DoEvents();
 
-                Check(BoolProp("ChatVisible") && fakePanel.Visible, "Mini Codex visible for hotkey isolation test");
+                Check(BoolProp("ChatVisible") && fakePanel.Visible, "Usage monitor visible for hotkey isolation test");
                 Check(!HotkeyRegistered("deleteHotkey") && !HotkeyRegistered("pasteHotkey"),
-                    "Opening Mini Codex releases Shelf Delete and Paste hotkeys");
+                    "Opening Usage monitor releases Shelf Delete and Paste hotkeys");
                 if (canOwnOsDelete) {
                     Check(TryProbeRegisterDeleteHotkey(probeWin.Handle),
-                        "OS Delete hotkey free for Mini Codex while open");
+                        "OS Delete hotkey free for Usage monitor while open");
                 }
                 if (canOwnOsPaste) {
                     Check(TryProbeRegisterHotkey(probeWin.Handle, 0x7778, modControl | modNoRepeat, (uint)Keys.V),
-                        "OS Paste hotkey free for Mini Codex while open");
+                        "OS Paste hotkey free for Usage monitor while open");
                 }
 
-                // Moving pointer over Shelf card 0 while Mini Codex is open/focused must not re-steal hotkeys
+                // Moving pointer over Shelf card 0 while Usage monitor is open/focused must not re-steal hotkeys
                 Message moveOverCard = Message.Create(f.Handle, 0x0200, IntPtr.Zero, MakeLParam(card0Client.X, card0Client.Y));
                 t.GetMethod("WndProc", flags).Invoke(f, new object[] { moveOverCard });
                 Application.DoEvents();
                 Check(!HotkeyRegistered("deleteHotkey") && !HotkeyRegistered("pasteHotkey"),
-                    "Pointer movement over Shelf while Mini Codex is open does not re-register hotkeys");
+                    "Pointer movement over Shelf while Usage monitor is open does not re-register hotkeys");
                 SendHotkeyMsg(deleteHotkeyId);
                 SendHotkeyMsg(pasteHotkeyId);
-                VerifyBankContentsUnchanged(expectedBank, "Blocked WM_HOTKEY while Mini Codex open");
+                VerifyBankContentsUnchanged(expectedBank, "Blocked WM_HOTKEY while Usage monitor open");
 
-                // Hiding Mini Codex restores Shelf hotkey behavior on re-hover
+                // Hiding Usage monitor restores Shelf hotkey behavior on re-hover
                 fakePanel.Hide();
                 Application.DoEvents();
-                Check(!BoolProp("ChatVisible") && !fakePanel.Visible, "Hide() closes Mini Codex after hotkey isolation check");
+                Check(!BoolProp("ChatVisible") && !fakePanel.Visible, "Hide() closes Usage monitor after hotkey isolation check");
                 Run("Expand", true);
                 PumpUntil(() => !AnimEnabled(), 500);
                 virtualCursor = new Point(LiveBounds().X + card0Client.X, LiveBounds().Y + card0Client.Y);
                 Run("OnMouseEnter", EventArgs.Empty);
                 Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, card0Client.X, card0Client.Y, 0));
-                if (canOwnOsDelete) Check(HotkeyRegistered("deleteHotkey"), "Delete hotkey restored after Mini Codex hidden");
-                if (canOwnOsPaste) Check(HotkeyRegistered("pasteHotkey"), "Paste hotkey restored after Mini Codex hidden");
+                if (canOwnOsDelete) Check(HotkeyRegistered("deleteHotkey"), "Delete hotkey restored after Usage monitor hidden");
+                if (canOwnOsPaste) Check(HotkeyRegistered("pasteHotkey"), "Paste hotkey restored after Usage monitor hidden");
             }
 
             // 7) No loss of bank contents across restart & no real ChatPanel ever loaded
             Check(factoryCalls == 1 && createdPanels.Count == 1,
-                "Single FakeMiniCodexForm reused for entire Shelf lifetime");
+                "Single FakeUsageMonitorForm reused for entire Shelf lifetime");
             VerifyBankContentsUnchanged(expectedBank, "Before Shelf restart");
 
             f.Close();
-            Check(panel.IsDisposed, "Closing Shelf disposes lazy Mini Codex panel");
+            Check(panel.IsDisposed, "Closing Shelf disposes lazy Usage monitor panel");
             Open(codexRoot);
             VerifyBankContentsUnchanged(expectedBank, "After Shelf restart");
             Check(GetAny("chatPanel") == null && !BoolProp("ChatVisible"),
-                "Restarted Shelf starts with Mini Codex uncreated and hidden");
+                "Restarted Shelf starts with Usage monitor uncreated and hidden");
         } finally {
+            if (f != null && !f.IsDisposed) f.Close();
+        }
+    }
+
+    static void RunCompletionNotificationTests(Rectangle a) {
+        string notifyRoot = Path.GetFullPath(@"work\notify" + Guid.NewGuid().ToString("N"));
+        string srcDir = Directory.CreateDirectory(Path.Combine(notifyRoot, "src")).FullName;
+        string txt1 = Path.Combine(srcDir, "one.txt");
+        File.WriteAllText(txt1, "Completion test file");
+
+        var createdWatchers = new List<FakeCodexCompletionWatcher>();
+        FieldInfo watcherFactoryField = t.GetField("codexWatcherFactory", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        Check(watcherFactoryField != null, "Shelf.codexWatcherFactory static field exists");
+        watcherFactoryField.SetValue(null, (Func<Action, IDisposable>)(cb => {
+            var w = new FakeCodexCompletionWatcher(cb);
+            createdWatchers.Add(w);
+            return w;
+        }));
+
+        try {
+            Open(notifyRoot);
+            Check(createdWatchers.Count == 1 && ReferenceEquals(Get("codexWatcher"), createdWatchers[0]) && !createdWatchers[0].Disposed,
+                "Codex completion watcher wired on Shelf startup");
+            Check(GetBubbleForm() == null, "Completion bubble starts lazy-uncreated");
+
+            FakeCodexCompletionWatcher watcher = createdWatchers[0];
+            var createdMonitors = new List<FakeUsageMonitorForm>();
+            SetAny("chatPanelFactory", (Func<Form>)(() => {
+                var m = new FakeUsageMonitorForm();
+                createdMonitors.Add(m);
+                return m;
+            }));
+
+            // 1) Background callback -> BeginInvoke on UI -> compact black rounded non-activating topmost pass-through bubble
+            Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
+            using (var focusOwner = new Form()) {
+                focusOwner.FormBorderStyle = FormBorderStyle.None;
+                focusOwner.ShowInTaskbar = false;
+                focusOwner.StartPosition = FormStartPosition.Manual;
+                focusOwner.Bounds = new Rectangle(a.Left + 80, a.Top + 80, 180, 80);
+                var inputBox = new TextBox { Dock = DockStyle.Top };
+                focusOwner.Controls.Add(inputBox);
+                focusOwner.Show();
+                focusOwner.Activate();
+                inputBox.Focus();
+                Application.DoEvents();
+                IntPtr fgBefore = GetForegroundWindow();
+                IntPtr focusBefore = GetFocus();
+                Form activeBefore = Form.ActiveForm;
+
+                watcher.FireFromBackgroundThread();
+                PumpUntil(() => {
+                    Form b = GetBubbleForm();
+                    return b != null && b.Visible && (double)BubbleProp(b, "CurrentAlpha") > 200.0;
+                }, 800);
+
+                Form bubble = GetBubbleForm();
+                Check(bubble != null && bubble.Visible, "Completion bubble appears from background callback");
+                Check((string)BubbleProp(bubble, "DisplayText") == "Codex finished", "Completion bubble text is 'Codex finished'");
+                Size compact = (Size)BubbleProp(bubble, "CompactSize");
+                Check(compact.Width > 80 && compact.Width <= 200 && compact.Height >= 26 && compact.Height <= 44,
+                    "Completion bubble has compact size (" + compact + ")");
+                int defaultHold = (int)BubbleField(bubble, "holdMs");
+                Check(defaultHold >= 3500 && defaultHold <= 4500, "Completion bubble default dismiss hold is ~4s (" + defaultHold + "ms)");
+
+                int exStyle = GetWindowLong(bubble.Handle, GWL_EXSTYLE);
+                const int expectedEx = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
+                Check((exStyle & expectedEx) == expectedEx, "Completion bubble is topmost, layered, toolwindow, transparent, non-activating");
+                Check(!bubble.ContainsFocus && Form.ActiveForm == activeBefore && GetForegroundWindow() == fgBefore &&
+                      GetFocus() == focusBefore && inputBox.Focused,
+                    "Completion bubble does not steal focus, textbox focus, or foreground activation");
+
+                // Also verify when Shelf itself is active/foreground before completion fires
+                bubble.GetType().GetMethod("DismissImmediate", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(bubble, null);
+                f.Activate();
+                Application.DoEvents();
+                IntPtr fgShelfBefore = GetForegroundWindow();
+                Form activeShelfBefore = Form.ActiveForm;
+                watcher.FireFromBackgroundThread();
+                PumpUntil(() => bubble.Visible && (double)BubbleProp(bubble, "CurrentAlpha") > 200.0, 800);
+                Check(bubble.Visible && !bubble.ContainsFocus && Form.ActiveForm == activeShelfBefore &&
+                      GetForegroundWindow() == fgShelfBefore,
+                    "Completion bubble does not steal focus or foreground when Shelf is active");
+
+                Rectangle bubbleRect = LiveFormBounds(bubble);
+                Point bubbleCenter = RectCenter(bubbleRect);
+                Check(HitTestHwnd(bubble.Handle, bubbleCenter) == HTTRANSPARENT, "Completion bubble hit-tests HTTRANSPARENT");
+
+                using (var behind = new BackdropForm()) {
+                    behind.FormBorderStyle = FormBorderStyle.None;
+                    behind.ShowInTaskbar = false;
+                    behind.StartPosition = FormStartPosition.Manual;
+                    behind.Bounds = new Rectangle(bubbleRect.X - 20, bubbleRect.Y - 20, bubbleRect.Width + 40, bubbleRect.Height + 40);
+                    behind.TopMost = true;
+                    behind.Show();
+                    SetWindowPos(bubble.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    SetWindowPos(behind.Handle, bubble.Handle, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    Application.DoEvents();
+                    Check(WindowAtScreen(bubbleCenter) == behind.Handle && HitTestHwnd(behind.Handle, bubbleCenter) == HTCLIENT,
+                        "Completion bubble passes input through to window behind");
+                }
+            }
+
+            // 2) Anchors near bar on all 4 edges in work area without blocking bar or expanded files
+            Point[] edgePts = {
+                new Point(a.Left, a.Top + a.Height / 2),
+                new Point(a.Right - 1, a.Top + a.Height / 2),
+                new Point(a.Left + a.Width / 2, a.Top),
+                new Point(a.Left + a.Width / 2, a.Bottom - 1)
+            };
+            Form activeBubble = GetBubbleForm();
+            for (int e = 0; e < edgePts.Length; e++) {
+                Run("MoveTo", edgePts[e]);
+                Application.DoEvents();
+                Rectangle barRect = LiveBounds();
+                Rectangle bRect = LiveFormBounds(activeBubble);
+                Check(a.Contains(bRect) && !bRect.IntersectsWith(barRect),
+                    "Completion bubble inside work area and disjoint from bar on edge " + e + " (" + bRect + ")");
+            }
+
+            var drop = new DragEventArgs(
+                new DataObject(DataFormats.FileDrop, new[] { txt1 }),
+                0, 0, 0, DragDropEffects.Copy, DragDropEffects.None);
+            Run("OnDragEnter", drop);
+            Run("OnDragDrop", drop);
+            PumpUntil(() => ((FileSystemInfo[])Get("files")).Length == 1, 3000);
+            Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
+            Run("Expand", true);
+            PumpUntil(() => !AnimEnabled(), 500);
+            Rectangle expandedShelfRect = LiveBounds();
+            Rectangle bubbleExpandedRect = LiveFormBounds(activeBubble);
+            Check(a.Contains(bubbleExpandedRect) && !bubbleExpandedRect.IntersectsWith(expandedShelfRect),
+                "Completion bubble shifts outside expanded shelf without blocking files (" + bubbleExpandedRect + ")");
+            Run("Expand", false);
+            PumpUntil(() => !AnimEnabled(), 400);
+
+            // 3) Burst coalescing, smooth fade-out & auto-dismissal
+            activeBubble.GetType().GetMethod("DismissImmediate", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(activeBubble, null);
+            SetBubbleField(activeBubble, "holdMs", 220);
+            SetBubbleField(activeBubble, "fadeInDurationMs", 60.0);
+            SetBubbleField(activeBubble, "fadeOutDurationMs", 120.0);
+
+            for (int k = 0; k < 5; k++) {
+                watcher.FireFromBackgroundThread();
+            }
+            PumpUntil(() => activeBubble.Visible && !(bool)BubbleProp(activeBubble, "IsFadingIn"), 400);
+            Check(ReferenceEquals(GetBubbleForm(), activeBubble) && activeBubble.Visible,
+                "Burst of completions coalesces into single visible bubble");
+
+            // Wait until fade-out begins, then fire another completion to verify smooth reverse back to visible
+            PumpUntil(() => (bool)BubbleProp(activeBubble, "IsFadingOut"), 600);
+            Check((bool)BubbleProp(activeBubble, "IsFadingOut") && activeBubble.Visible,
+                "Completion bubble enters smooth fade-out after hold interval");
+            double alphaDuringFadeOut = (double)BubbleProp(activeBubble, "CurrentAlpha");
+            watcher.FireFromBackgroundThread();
+            Pump(30);
+            Check(activeBubble.Visible && !(bool)BubbleProp(activeBubble, "IsFadingOut") && (double)BubbleProp(activeBubble, "CurrentAlpha") >= alphaDuringFadeOut,
+                "Completion during fade-out coalesces smoothly without resetting to hidden");
+
+            // Let burst settle and verify full fade-out and auto-dismiss
+            PumpUntil(() => !activeBubble.Visible, 900);
+            Check(!activeBubble.Visible && !(bool)BubbleProp(activeBubble, "IsActive"),
+                "Completion bubble auto-dismisses after hold + fade-out");
+
+            // 4) Refresh visible usage (and skip refresh when hidden)
+            Check(createdMonitors.Count == 0, "Usage monitor still uncreated before opening");
+            RunAny("ToggleChat");
+            Application.DoEvents();
+            Check(BoolProp("ChatVisible") && createdMonitors.Count == 1, "Usage monitor opened for refresh check");
+            FakeUsageMonitorForm monitor = createdMonitors[0];
+            int refreshBefore = monitor.RefreshUsageCount;
+
+            watcher.FireFromBackgroundThread();
+            PumpUntil(() => monitor.RefreshUsageCount > refreshBefore && activeBubble.Visible, 500);
+            Check(monitor.RefreshUsageCount == refreshBefore + 1, "Visible Usage monitor refreshes on Codex completion");
+            Check(a.Contains(LiveFormBounds(activeBubble)) && !LiveFormBounds(activeBubble).IntersectsWith(LiveFormBounds(monitor)),
+                "Completion bubble avoids overlapping visible Usage monitor");
+
+            RunAny("ToggleChat");
+            Application.DoEvents();
+            Check(!BoolProp("ChatVisible"), "Usage monitor hidden before off-visibility refresh check");
+            int refreshWhenHidden = monitor.RefreshUsageCount;
+            watcher.FireFromBackgroundThread();
+            PumpUntil(() => activeBubble.Visible, 500);
+            Check(monitor.RefreshUsageCount == refreshWhenHidden, "Hidden Usage monitor is not refreshed on completion");
+
+            // 5) Context menu notifications toggle (default ON -> OFF dismisses bubble & persists; still refreshes visible usage; ON re-enables)
+            Run("MenuAt", new Point(4, 4), -1);
+            Application.DoEvents();
+            var menuStrip = (ContextMenuStrip)Get("menu");
+            ToolStripMenuItem notifyToggle = null;
+            foreach (ToolStripItem mi in menuStrip.Items) {
+                if (mi.Text != null && mi.Text.IndexOf("notifications", StringComparison.OrdinalIgnoreCase) >= 0) {
+                    notifyToggle = mi as ToolStripMenuItem;
+                    break;
+                }
+            }
+            Check(notifyToggle != null && notifyToggle.Checked, "Notifications menu toggle starts checked ON");
+            notifyToggle.PerformClick();
+            Application.DoEvents();
+            Check(!activeBubble.Visible, "Turning notifications OFF immediately dismisses active bubble");
+
+            watcher.FireFromBackgroundThread();
+            Pump(120);
+            Check(!activeBubble.Visible, "Completion does not show bubble when notifications are OFF");
+
+            // Visible usage still refreshes even when bubble notifications are OFF
+            RunAny("ToggleChat");
+            Application.DoEvents();
+            int refreshWhileMuted = monitor.RefreshUsageCount;
+            watcher.FireFromBackgroundThread();
+            PumpUntil(() => monitor.RefreshUsageCount > refreshWhileMuted, 500);
+            Check(monitor.RefreshUsageCount == refreshWhileMuted + 1 && !activeBubble.Visible,
+                "Visible Usage monitor still refreshes when notifications are muted");
+            RunAny("ToggleChat");
+            Application.DoEvents();
+
+            // Restart Shelf and confirm watcher disposal + notifications OFF persistence
+            f.Close();
+            Check(watcher.Disposed && activeBubble.IsDisposed, "Closing Shelf disposes watcher and completion bubble");
+            watcher.Callback();
+
+            Open(notifyRoot);
+            Check(createdWatchers.Count == 2 && ReferenceEquals(Get("codexWatcher"), createdWatchers[1]),
+                "Restarted Shelf wires fresh Codex completion watcher");
+            FakeCodexCompletionWatcher watcher2 = createdWatchers[1];
+            watcher2.FireFromBackgroundThread();
+            Pump(120);
+            Form bubbleAfterRestart = GetBubbleForm();
+            Check(bubbleAfterRestart == null || !bubbleAfterRestart.Visible,
+                "Notifications OFF preference persists across restart");
+
+            // Toggle notifications back ON and confirm bubble shows again
+            Run("MenuAt", new Point(4, 4), -1);
+            Application.DoEvents();
+            menuStrip = (ContextMenuStrip)Get("menu");
+            notifyToggle = null;
+            foreach (ToolStripItem mi in menuStrip.Items) {
+                if (mi.Text != null && mi.Text.IndexOf("notifications", StringComparison.OrdinalIgnoreCase) >= 0) {
+                    notifyToggle = mi as ToolStripMenuItem;
+                    break;
+                }
+            }
+            Check(notifyToggle != null && !notifyToggle.Checked, "Context menu reflects persisted notifications OFF state");
+            notifyToggle.PerformClick();
+            Application.DoEvents();
+            watcher2.FireFromBackgroundThread();
+            PumpUntil(() => {
+                Form b = GetBubbleForm();
+                return b != null && b.Visible;
+            }, 500);
+            bubbleAfterRestart = GetBubbleForm();
+            Check(bubbleAfterRestart != null && bubbleAfterRestart.Visible,
+                "Re-enabling notifications via context menu restores completion bubble");
+        } finally {
+            watcherFactoryField.SetValue(null, null);
             if (f != null && !f.IsDisposed) f.Close();
         }
     }

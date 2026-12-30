@@ -16,11 +16,11 @@ Run `.\verify.ps1` from the same directory after building to check storage, drag
 
 To check that icons stay anchored as the panel opens, run `..\perf\reveal.ps1 -Exe .\FileBank.exe` from the source directory. This test uses a temporary bank and checks the rendered pixels on all four edges.
 
-## Mini Codex
+## Usage and completion alerts
 
-Double-click the black edge bar to open Mini Codex. Double-click again or choose Back to files to return. Choose a provider, optionally enter a model, and select a project folder for read-only coding help. The selected provider can read project context when you send a request. Bank items are never automatically attached.
+Double-click the black edge bar to check remaining quota and reset times. Double-click again to return to files. Codex and Antigravity use their local command-line sign-ins. Claude and Gemini account quotas are unavailable.
 
-Mini Codex uses local command-line tools and their own sign-ins. Install and sign into the provider you want to use (codex, claude, gemini or agy). For Codex and Antigravity, percentages show quota remaining and times in parentheses show how long until reset. Antigravity uses the local agy sign-in. Claude and Gemini account quotas are unavailable. Per-reply usage is shown separately when the provider reports it.
+When a local Codex turn finishes, a small bubble appears beside the bar and fades away without taking focus. Right-click the bar to turn notifications on or off. File Bank watches for new completion events in the local Codex sessions folder. Remote sessions and sessions without local event logs cannot trigger alerts. A finished turn does not guarantee that a build or task succeeded.
 
 ## Apple Music
 

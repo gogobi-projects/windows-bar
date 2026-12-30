@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.IO;
+using System.Drawing.Text;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -9,136 +11,153 @@ using System.Windows.Forms;
 
 internal sealed class ChatPanel : Form
 {
-    internal const int PanelWidth = 400;
-    internal const int PanelHeight = 580;
+    internal const int PanelWidth = 342;
+    internal const int PanelHeight = 230;
 
-    static readonly string[] Providers = new string[] { "Codex", "Claude", "Gemini", "Antigravity" };
+    internal static readonly string[] Providers = new string[] { "Codex", "Antigravity", "Claude", "Gemini" };
 
     const int CornerRadius = 14;
+    const int OuterPadding = 14;
+    const int PeriodicRefreshIntervalMs = 60000;
+    const int StaleTickGuardSeconds = 12;
+
     const int DwmWindowCornerPreference = 33;
     const int DwmBorderColor = 34;
     const int DwmRoundCorners = 2;
-    const int EmSetCueBanner = 0x1501;
 
-    static readonly Color ColorOuterBlack = Color.Black;
-    static readonly Color ColorSurface = Color.FromArgb(15, 15, 18);
-    static readonly Color ColorSurfaceRaised = Color.FromArgb(22, 22, 26);
-    static readonly Color ColorInputBg = Color.FromArgb(26, 26, 31);
-    static readonly Color ColorTranscriptBg = Color.FromArgb(12, 12, 15);
-    static readonly Color ColorDivider = Color.FromArgb(38, 38, 44);
-    static readonly Color ColorBorder = Color.FromArgb(52, 52, 60);
-    static readonly Color ColorTextPrimary = Color.FromArgb(244, 244, 246);
-    static readonly Color ColorTextSecondary = Color.FromArgb(172, 172, 180);
-    static readonly Color ColorTextMuted = Color.FromArgb(118, 118, 128);
-    static readonly Color ColorButtonHover = Color.FromArgb(40, 40, 47);
-    static readonly Color ColorPrimaryButtonBg = Color.FromArgb(242, 242, 245);
-    static readonly Color ColorPrimaryButtonFg = Color.FromArgb(12, 12, 14);
-    static readonly Color ColorErrorText = Color.FromArgb(228, 160, 160);
+    static readonly Color ColorOuterBlack = Color.FromArgb(10, 10, 12);
+    static readonly Color ColorSurface = Color.FromArgb(14, 14, 17);
+    static readonly Color ColorCardBg = Color.FromArgb(20, 20, 25);
+    static readonly Color ColorSegmentTrack = Color.FromArgb(18, 18, 22);
+    static readonly Color ColorSegmentActive = Color.FromArgb(37, 37, 45);
+    static readonly Color ColorSegmentHover = Color.FromArgb(27, 27, 33);
+    static readonly Color ColorButtonBg = Color.FromArgb(22, 22, 27);
+    static readonly Color ColorButtonHover = Color.FromArgb(36, 36, 44);
+    static readonly Color ColorButtonPressed = Color.FromArgb(46, 46, 56);
+    static readonly Color ColorBorder = Color.FromArgb(44, 44, 52);
+    static readonly Color ColorBorderStrong = Color.FromArgb(64, 64, 76);
+    static readonly Color ColorBarTrack = Color.FromArgb(36, 36, 44);
+    static readonly Color ColorTextPrimary = Color.FromArgb(245, 245, 247);
+    static readonly Color ColorTextSecondary = Color.FromArgb(176, 176, 186);
+    static readonly Color ColorTextMuted = Color.FromArgb(124, 124, 136);
+    static readonly Color ColorHealthy = Color.FromArgb(52, 211, 153);
+    static readonly Color ColorWarning = Color.FromArgb(251, 191, 36);
+    static readonly Color ColorCritical = Color.FromArgb(248, 113, 113);
+    static readonly Color ColorAccent = Color.FromArgb(96, 165, 250);
 
-    enum PanelState
+    internal enum UsageViewState
     {
-        Idle,
-        Busy
+        Loading,
+        Ready,
+        Unlimited,
+        Unavailable
+    }
+
+    internal struct UsageBarItem
+    {
+        public string Group;
+        public string Label;
+        public int RemainingPercent;
+        public string ResetText;
+    }
+
+    internal sealed class UsageSnapshot
+    {
+        public string Provider;
+        public UsageViewState State;
+        public UsageBarItem[] Items;
+        public string StatusTitle;
+        public string StatusDetail;
+        public DateTime UpdatedAtLocal;
+        public string RawText;
+    }
+
+    enum HitZone
+    {
+        None,
+        RefreshButton,
+        CloseButton,
+        Provider0,
+        Provider1,
+        Provider2,
+        Provider3
     }
 
     [DllImport("dwmapi.dll")]
     static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
-
-    readonly Func<string, bool> isInstalledFn;
-    readonly Func<string, string, string, string, string, CancellationToken, Task<MiniReply>> askAsyncFn;
     readonly Func<string, CancellationToken, Task<string>> readQuotaAsyncFn;
-    readonly string defaultScratchFolder;
+    readonly Dictionary<string, UsageSnapshot> snapshotCache = new Dictionary<string, UsageSnapshot>(StringComparer.OrdinalIgnoreCase);
 
-    readonly Font headerFont;
-    readonly Font bodyFont;
-    readonly Font smallFont;
-    readonly Font boldSmallFont;
-    readonly Font monoSmallFont;
+    readonly Font titleFont;
+    readonly Font subtitleFont;
+    readonly Font segmentFont;
+    readonly Font segmentBoldFont;
+    readonly Font labelBoldFont;
+    readonly Font percentFont;
+    readonly Font captionFont;
+    readonly Font detailFont;
     readonly ToolTip tip;
+    readonly System.Windows.Forms.Timer refreshTimer;
 
-    readonly TableLayoutPanel layout;
-    readonly Panel headerPanel;
-    readonly Button backButton;
-    readonly Label titleLabel;
-    readonly Button newButton;
+    readonly Rectangle refreshButtonRect = new Rectangle(PanelWidth - OuterPadding - 58, 11, 26, 24);
+    readonly Rectangle closeButtonRect = new Rectangle(PanelWidth - OuterPadding - 26, 11, 26, 24);
+    readonly Rectangle segmentTrackRect = new Rectangle(OuterPadding, 44, PanelWidth - OuterPadding * 2, 30);
+    readonly Rectangle[] providerRects;
+    readonly Rectangle bodyRect = new Rectangle(OuterPadding, 84, PanelWidth - OuterPadding * 2, PanelHeight - 84 - OuterPadding);
 
-    readonly Panel configPanel;
-    readonly ComboBox providerCombo;
-    readonly Panel modelFrame;
-    readonly TextBox modelBox;
-    readonly Label folderLabel;
-    readonly Button folderButton;
-
-    readonly Panel quotaPanel;
-    readonly Label quotaLabel;
-    readonly Button refreshQuotaButton;
-
-    readonly Panel installBanner;
-    readonly Label installLabel;
-
-    readonly Panel transcriptPanel;
-    readonly RichTextBox transcriptBox;
-    readonly Label emptyTranscriptLabel;
-
-    readonly Panel turnUsagePanel;
-    readonly Label turnUsageLabel;
-
-    readonly Panel promptPanel;
-    readonly Panel promptFrame;
-    readonly TextBox promptBox;
-    readonly Label promptPlaceholderLabel;
-    readonly Button sendCancelButton;
-
-    PanelState state = PanelState.Idle;
     string currentProvider = Providers[0];
-    string currentModel = string.Empty;
-    string currentFolder;
-    string sessionId;
-    bool providerInstalled = true;
-    bool hasShownOnce;
-    bool quotaDirtyOnShow = true;
-    bool transcriptHasEntries;
-    bool modalDialogOpen;
-    bool dwmRounded;
-    string lastTurnUsage = string.Empty;
+    bool isRefreshing;
+    string inFlightProvider;
+    DateTime inFlightStartedUtc;
+    long refreshGeneration;
+    CancellationTokenSource activeCts;
 
-    CancellationTokenSource askCts;
-    long askGeneration;
-    CancellationTokenSource quotaCts;
-    long quotaGeneration;
+    HitZone hoverZone = HitZone.None;
+    HitZone pressedZone = HitZone.None;
+    HitZone focusZone = HitZone.None;
+    bool keyboardFocusActive;
+    bool dwmRounded;
+    string lastToolTipText = string.Empty;
+
+    internal event EventHandler UsageUpdated;
 
     public ChatPanel()
-        : this(MiniProvider.IsInstalled, MiniProvider.AskAsync, MiniQuota.ReadAsync, GetDefaultScratchFolder())
+        : this(MiniQuota.ReadAsync)
     {
     }
 
-    internal ChatPanel(
-        Func<string, bool> isInstalled,
-        Func<string, string, string, string, string, CancellationToken, Task<MiniReply>> askAsync,
-        Func<string, CancellationToken, Task<string>> readQuotaAsync,
-        string defaultWorkspaceFolder)
+    internal ChatPanel(Func<string, CancellationToken, Task<string>> readQuotaAsync)
     {
-        if (isInstalled == null) throw new ArgumentNullException("isInstalled");
-        if (askAsync == null) throw new ArgumentNullException("askAsync");
-        if (readQuotaAsync == null) throw new ArgumentNullException("readQuotaAsync");
+        if (readQuotaAsync == null)
+        {
+            throw new ArgumentNullException("readQuotaAsync");
+        }
 
-        isInstalledFn = isInstalled;
-        askAsyncFn = askAsync;
         readQuotaAsyncFn = readQuotaAsync;
-        defaultScratchFolder = string.IsNullOrWhiteSpace(defaultWorkspaceFolder)
-            ? GetDefaultScratchFolder()
-            : Path.GetFullPath(defaultWorkspaceFolder);
-        currentFolder = defaultScratchFolder;
 
-        headerFont = new Font("Segoe UI", 13f, FontStyle.Bold, GraphicsUnit.Pixel);
-        bodyFont = new Font("Segoe UI", 12.5f, FontStyle.Regular, GraphicsUnit.Pixel);
-        smallFont = new Font("Segoe UI", 11f, FontStyle.Regular, GraphicsUnit.Pixel);
-        boldSmallFont = new Font("Segoe UI", 11f, FontStyle.Bold, GraphicsUnit.Pixel);
-        monoSmallFont = new Font("Consolas", 11f, FontStyle.Regular, GraphicsUnit.Pixel);
+        SetStyle(
+            ControlStyles.AllPaintingInWmPaint |
+            ControlStyles.UserPaint |
+            ControlStyles.OptimizedDoubleBuffer |
+            ControlStyles.ResizeRedraw,
+            true);
+
+        titleFont = new Font("Segoe UI", 13.5f, FontStyle.Bold, GraphicsUnit.Pixel);
+        subtitleFont = new Font("Segoe UI", 10.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+        segmentFont = new Font("Segoe UI", 11.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+        segmentBoldFont = new Font("Segoe UI", 11.5f, FontStyle.Bold, GraphicsUnit.Pixel);
+        labelBoldFont = new Font("Segoe UI", 12f, FontStyle.Bold, GraphicsUnit.Pixel);
+        percentFont = new Font("Segoe UI", 12.5f, FontStyle.Bold, GraphicsUnit.Pixel);
+        captionFont = new Font("Segoe UI", 10.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+        detailFont = new Font("Segoe UI", 11.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+
         tip = new ToolTip();
+        refreshTimer = new System.Windows.Forms.Timer();
+        refreshTimer.Interval = PeriodicRefreshIntervalMs;
+        refreshTimer.Tick += OnPeriodicTick;
+
+        providerRects = BuildProviderRects(segmentTrackRect);
 
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
@@ -149,425 +168,1000 @@ internal sealed class ChatPanel : Form
         ShowInTaskbar = false;
         TopMost = true;
         KeyPreview = true;
+        DoubleBuffered = true;
         BackColor = ColorOuterBlack;
         ForeColor = ColorTextPrimary;
-        Padding = new Padding(1);
-        Text = "Mini Codex";
-
-        layout = new TableLayoutPanel();
-        layout.Dock = DockStyle.Fill;
-        layout.ColumnCount = 1;
-        layout.RowCount = 7;
-        layout.Margin = new Padding(0);
-        layout.Padding = new Padding(0);
-        layout.BackColor = ColorSurface;
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40f));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 70f));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 32f));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 24f));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 84f));
-
-        // 0: Header
-        headerPanel = new Panel { Dock = DockStyle.Fill, BackColor = ColorSurface, Margin = new Padding(0) };
-        headerPanel.Paint += DrawBottomDivider;
-
-        backButton = CreateSubtleButton("← Back to files", 112, 26);
-        backButton.Name = "BackToFilesButton";
-        backButton.AccessibleName = "Back to files";
-        backButton.Location = new Point(10, 7);
-        backButton.Click += delegate { Hide(); };
-
-        titleLabel = new Label
-        {
-            Name = "TitleLabel",
-            Text = "Mini Codex",
-            Font = headerFont,
-            ForeColor = ColorTextPrimary,
-            BackColor = ColorSurface,
-            TextAlign = ContentAlignment.MiddleCenter,
-            AutoSize = false,
-            Location = new Point(128, 7),
-            Size = new Size(142, 26)
-        };
-
-        newButton = CreateSubtleButton("New", 52, 26);
-        newButton.Name = "NewSessionButton";
-        newButton.AccessibleName = "New session";
-        newButton.Location = new Point(336, 7);
-        newButton.Click += delegate { StartNewSession(); };
-        tip.SetToolTip(newButton, "Start a new conversation session");
-
-        headerPanel.Controls.Add(backButton);
-        headerPanel.Controls.Add(titleLabel);
-        headerPanel.Controls.Add(newButton);
-
-        // 1: Provider, model override, workspace folder
-        configPanel = new Panel { Dock = DockStyle.Fill, BackColor = ColorSurface, Margin = new Padding(0) };
-        configPanel.Paint += DrawBottomDivider;
-
-        providerCombo = new ComboBox
-        {
-            Name = "ProviderComboBox",
-            AccessibleName = "Provider",
-            DropDownStyle = ComboBoxStyle.DropDownList,
-            FlatStyle = FlatStyle.Flat,
-            DrawMode = DrawMode.OwnerDrawFixed,
-            BackColor = ColorInputBg,
-            ForeColor = ColorTextPrimary,
-            Font = bodyFont,
-            ItemHeight = 20,
-            Location = new Point(10, 8),
-            Size = new Size(118, 26)
-        };
-        for (int i = 0; i < Providers.Length; i++)
-            providerCombo.Items.Add(Providers[i]);
-        providerCombo.SelectedIndex = 0;
-        providerCombo.DrawItem += OnDrawProviderItem;
-        providerCombo.SelectedIndexChanged += OnProviderChanged;
-
-        modelFrame = new Panel
-        {
-            BackColor = ColorInputBg,
-            Location = new Point(136, 8),
-            Size = new Size(252, 26),
-            Padding = new Padding(7, 5, 7, 3)
-        };
-        modelFrame.Paint += DrawControlBorder;
-
-        modelBox = new TextBox
-        {
-            Name = "ModelTextBox",
-            AccessibleName = "Model override",
-            BorderStyle = BorderStyle.None,
-            BackColor = ColorInputBg,
-            ForeColor = ColorTextPrimary,
-            Font = smallFont,
-            Dock = DockStyle.Fill
-        };
-        modelBox.TextChanged += OnModelChanged;
-        modelBox.KeyDown += OnModelKeyDown;
-        modelBox.HandleCreated += delegate { ApplyModelCueBanner(); };
-        modelFrame.Controls.Add(modelBox);
-
-        folderLabel = new Label
-        {
-            Name = "WorkspaceLabel",
-            AccessibleName = "Workspace folder",
-            AutoEllipsis = true,
-            BackColor = ColorSurfaceRaised,
-            ForeColor = ColorTextSecondary,
-            Font = smallFont,
-            TextAlign = ContentAlignment.MiddleLeft,
-            Location = new Point(10, 40),
-            Size = new Size(298, 22),
-            Padding = new Padding(6, 0, 6, 0)
-        };
-        folderLabel.Paint += DrawControlBorder;
-
-        folderButton = CreateSubtleButton("Folder...", 74, 22);
-        folderButton.Name = "ChooseFolderButton";
-        folderButton.AccessibleName = "Choose workspace folder";
-        folderButton.Location = new Point(314, 40);
-        folderButton.Click += delegate { ChooseWorkspaceFolder(); };
-
-        configPanel.Controls.Add(providerCombo);
-        configPanel.Controls.Add(modelFrame);
-        configPanel.Controls.Add(folderLabel);
-        configPanel.Controls.Add(folderButton);
-
-        // 2: Account quota / remaining & reset times
-        quotaPanel = new Panel { Dock = DockStyle.Fill, BackColor = ColorSurfaceRaised, Margin = new Padding(0) };
-        quotaPanel.Paint += DrawBottomDivider;
-
-        quotaLabel = new Label
-        {
-            Name = "AccountUsageLabel",
-            AccessibleName = "Account usage",
-            AutoEllipsis = true,
-            BackColor = ColorSurfaceRaised,
-            ForeColor = ColorTextSecondary,
-            Font = smallFont,
-            TextAlign = ContentAlignment.MiddleLeft,
-            Location = new Point(10, 4),
-            Size = new Size(300, 24),
-            Text = "Account: Not checked yet"
-        };
-
-        refreshQuotaButton = CreateSubtleButton("Refresh", 72, 22);
-        refreshQuotaButton.Name = "RefreshQuotaButton";
-        refreshQuotaButton.AccessibleName = "Refresh account usage";
-        refreshQuotaButton.Location = new Point(316, 5);
-        refreshQuotaButton.Click += delegate { RefreshAllProviderData(); };
-
-        quotaPanel.Controls.Add(quotaLabel);
-        quotaPanel.Controls.Add(refreshQuotaButton);
-
-        // 3: Installation / login guidance banner
-        installBanner = new Panel
-        {
-            Name = "InstallGuidanceBanner",
-            Dock = DockStyle.Top,
-            BackColor = Color.FromArgb(24, 24, 28),
-            Margin = new Padding(0),
-            Padding = new Padding(12, 6, 12, 8),
-            AutoSize = true,
-            Visible = false
-        };
-        installBanner.Paint += DrawBottomDivider;
-
-        installLabel = new Label
-        {
-            Name = "InstallGuidanceLabel",
-            AccessibleName = "Installation and login guidance",
-            AutoSize = true,
-            MaximumSize = new Size(PanelWidth - 26, 0),
-            BackColor = Color.Transparent,
-            ForeColor = ColorTextPrimary,
-            Font = smallFont
-        };
-        installBanner.Controls.Add(installLabel);
-
-        // 4: Transcript
-        transcriptPanel = new Panel
-        {
-            Dock = DockStyle.Fill,
-            BackColor = ColorTranscriptBg,
-            Margin = new Padding(0),
-            Padding = new Padding(10, 8, 8, 6)
-        };
-
-        transcriptBox = new RichTextBox
-        {
-            Name = "TranscriptBox",
-            AccessibleName = "Conversation transcript",
-            Dock = DockStyle.Fill,
-            BorderStyle = BorderStyle.None,
-            ReadOnly = true,
-            BackColor = ColorTranscriptBg,
-            ForeColor = ColorTextPrimary,
-            Font = bodyFont,
-            ScrollBars = RichTextBoxScrollBars.Vertical,
-            WordWrap = true,
-            DetectUrls = false,
-            HideSelection = false,
-            TabStop = true
-        };
-
-        emptyTranscriptLabel = new Label
-        {
-            Name = "EmptyTranscriptLabel",
-            Text = "Pick a provider and workspace folder, then ask a coding question below.",
-            BackColor = ColorTranscriptBg,
-            ForeColor = ColorTextMuted,
-            Font = bodyFont,
-            TextAlign = ContentAlignment.MiddleCenter,
-            Dock = DockStyle.Fill
-        };
-        emptyTranscriptLabel.Click += delegate { FocusPrompt(); };
-
-        transcriptPanel.Controls.Add(transcriptBox);
-        transcriptPanel.Controls.Add(emptyTranscriptLabel);
-        emptyTranscriptLabel.BringToFront();
-
-        // 5: Per-turn usage bar
-        turnUsagePanel = new Panel { Dock = DockStyle.Fill, BackColor = ColorSurface, Margin = new Padding(0) };
-        turnUsagePanel.Paint += DrawTopDivider;
-
-        turnUsageLabel = new Label
-        {
-            Name = "TurnUsageLabel",
-            AccessibleName = "Last turn usage",
-            AutoEllipsis = true,
-            BackColor = ColorSurface,
-            ForeColor = ColorTextMuted,
-            Font = monoSmallFont,
-            TextAlign = ContentAlignment.MiddleLeft,
-            Location = new Point(10, 2),
-            Size = new Size(PanelWidth - 22, 20),
-            Text = "Turn usage: —"
-        };
-        turnUsagePanel.Controls.Add(turnUsageLabel);
-
-        // 6: Prompt input + Send/Cancel
-        promptPanel = new Panel { Dock = DockStyle.Fill, BackColor = ColorSurface, Margin = new Padding(0) };
-        promptPanel.Paint += DrawTopDivider;
-
-        promptFrame = new Panel
-        {
-            BackColor = ColorInputBg,
-            Location = new Point(10, 10),
-            Size = new Size(298, 62),
-            Padding = new Padding(8, 7, 8, 7)
-        };
-        promptFrame.Paint += DrawControlBorder;
-
-        promptBox = new TextBox
-        {
-            Name = "PromptTextBox",
-            AccessibleName = "Prompt",
-            Multiline = true,
-            AcceptsReturn = true,
-            BorderStyle = BorderStyle.None,
-            BackColor = ColorInputBg,
-            ForeColor = ColorTextPrimary,
-            Font = bodyFont,
-            ScrollBars = ScrollBars.Vertical,
-            Dock = DockStyle.Fill
-        };
-        promptBox.KeyDown += OnPromptKeyDown;
-        promptBox.TextChanged += delegate { UpdatePromptPlaceholder(); UpdateUiState(); };
-
-        promptPlaceholderLabel = new Label
-        {
-            Text = "Ask Mini Codex... (Enter to send, Shift+Enter for newline)",
-            BackColor = ColorInputBg,
-            ForeColor = ColorTextMuted,
-            Font = smallFont,
-            AutoSize = false,
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.TopLeft
-        };
-        promptPlaceholderLabel.Click += delegate { FocusPrompt(); };
-
-        promptFrame.Controls.Add(promptBox);
-        promptFrame.Controls.Add(promptPlaceholderLabel);
-        promptPlaceholderLabel.BringToFront();
-
-        sendCancelButton = new Button
-        {
-            Name = "SendCancelButton",
-            AccessibleName = "Send prompt",
-            FlatStyle = FlatStyle.Flat,
-            Font = boldSmallFont,
-            Location = new Point(316, 10),
-            Size = new Size(72, 62),
-            TabStop = true,
-            Cursor = Cursors.Hand
-        };
-        sendCancelButton.FlatAppearance.BorderSize = 1;
-        sendCancelButton.Click += delegate { OnSendOrCancelClicked(); };
-
-        promptPanel.Controls.Add(promptFrame);
-        promptPanel.Controls.Add(sendCancelButton);
-
-        layout.Controls.Add(headerPanel, 0, 0);
-        layout.Controls.Add(configPanel, 0, 1);
-        layout.Controls.Add(quotaPanel, 0, 2);
-        layout.Controls.Add(installBanner, 0, 3);
-        layout.Controls.Add(transcriptPanel, 0, 4);
-        layout.Controls.Add(turnUsagePanel, 0, 5);
-        layout.Controls.Add(promptPanel, 0, 6);
-
-        Controls.Add(layout);
-
-        UpdateFolderLabel();
-        UpdateUiState();
+        Text = "Usage";
+        AccessibleName = "Usage monitor";
     }
 
-    internal string SelectedProvider { get { return currentProvider; } }
-    internal string ModelOverride { get { return currentModel; } }
-    internal string WorkspaceFolder { get { return currentFolder; } }
-    internal string SessionId { get { return sessionId; } }
-    internal string TranscriptText { get { return transcriptBox.Text; } }
-    internal string AccountUsageText { get { return quotaLabel.Text; } }
-    internal string TurnUsageText { get { return turnUsageLabel.Text; } }
-    internal bool InstallGuidanceVisible { get { return installBanner.Visible; } }
-    internal bool IsBusy { get { return state == PanelState.Busy; } }
-
-    static string GetDefaultScratchFolder()
+    internal string SelectedProvider
     {
-        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        if (string.IsNullOrWhiteSpace(localAppData))
-            localAppData = Path.GetTempPath();
-        return Path.Combine(localAppData, "FileBank", "MiniCodexScratch");
+        get { return currentProvider; }
     }
 
-    static string NormalizeProvider(string provider)
+    internal UsageSnapshot CurrentSnapshot
     {
-        if (!string.IsNullOrWhiteSpace(provider))
+        get
         {
-            for (int i = 0; i < Providers.Length; i++)
+            UsageSnapshot cached;
+            if (snapshotCache.TryGetValue(currentProvider, out cached))
             {
-                if (string.Equals(Providers[i], provider.Trim(), StringComparison.OrdinalIgnoreCase))
-                    return Providers[i];
+                return cached;
             }
+            return CreateLoadingSnapshot(currentProvider);
         }
-        return Providers[0];
+    }
+
+    internal bool IsRefreshing
+    {
+        get { return isRefreshing; }
+    }
+
+    internal bool PeriodicTimerActive
+    {
+        get { return refreshTimer.Enabled; }
+    }
+
+    internal void SelectProvider(string provider)
+    {
+        string normalized = NormalizeProvider(provider);
+        if (string.Equals(normalized, currentProvider, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        currentProvider = normalized;
+        Invalidate();
+        RefreshUsage();
+    }
+
+    public void RefreshUsage()
+    {
+        if (IsDisposed || Disposing)
+        {
+            return;
+        }
+
+        if (InvokeRequired)
+        {
+            try
+            {
+                BeginInvoke((Action)RefreshUsage);
+            }
+            catch
+            {
+            }
+            return;
+        }
+
+        StartUsageRefresh();
     }
 
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
         ApplyWindowRounding();
-        ApplyModelCueBanner();
     }
 
     protected override void OnVisibleChanged(EventArgs e)
     {
         base.OnVisibleChanged(e);
-        if (!Visible || IsDisposed || Disposing) return;
-
-        EnsureDefaultScratchExists();
-        if (!hasShownOnce || quotaDirtyOnShow)
+        if (IsDisposed || Disposing)
         {
-            hasShownOnce = true;
-            quotaDirtyOnShow = false;
-            RefreshAllProviderData();
+            return;
         }
-        FocusPrompt();
-    }
 
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        base.OnPaint(e);
-        if (dwmRounded) return;
-
-        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        RectangleF rect = new RectangleF(0.5f, 0.5f, ClientSize.Width - 1f, ClientSize.Height - 1f);
-        using (GraphicsPath path = MakeRoundedRect(rect, CornerRadius))
-        using (Pen pen = new Pen(ColorBorder, 1f))
+        if (Visible)
         {
-            e.Graphics.DrawPath(pen, path);
+            if (!refreshTimer.Enabled)
+            {
+                refreshTimer.Start();
+            }
+            RefreshUsage();
+        }
+        else
+        {
+            if (refreshTimer.Enabled)
+            {
+                refreshTimer.Stop();
+            }
+            CancelActiveRefresh();
+            pressedZone = HitZone.None;
+            hoverZone = HitZone.None;
+            UpdateToolTip(string.Empty);
         }
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
-        if (keyData == Keys.Escape && !modalDialogOpen && !providerCombo.DroppedDown)
+        if (keyData == Keys.Escape)
         {
             Hide();
             return true;
         }
+        if (keyData == Keys.F5 || keyData == (Keys.Control | Keys.R))
+        {
+            RefreshUsage();
+            return true;
+        }
+        if (keyData == Keys.Left)
+        {
+            MoveProviderSelection(-1);
+            return true;
+        }
+        if (keyData == Keys.Right)
+        {
+            MoveProviderSelection(1);
+            return true;
+        }
+        if (keyData == Keys.Tab)
+        {
+            CycleKeyboardFocus(1);
+            return true;
+        }
+        if (keyData == (Keys.Shift | Keys.Tab))
+        {
+            CycleKeyboardFocus(-1);
+            return true;
+        }
+        if ((keyData == Keys.Enter || keyData == Keys.Space) && keyboardFocusActive && focusZone != HitZone.None)
+        {
+            ActivateZone(focusZone);
+            return true;
+        }
         return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        HitZone next = HitTest(e.Location);
+        if (next != hoverZone)
+        {
+            hoverZone = next;
+            Cursor = next == HitZone.None ? Cursors.Default : Cursors.Hand;
+            UpdateToolTipForZone(next);
+            Invalidate();
+        }
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        base.OnMouseLeave(e);
+        if (hoverZone != HitZone.None || pressedZone != HitZone.None)
+        {
+            hoverZone = HitZone.None;
+            pressedZone = HitZone.None;
+            Cursor = Cursors.Default;
+            UpdateToolTip(string.Empty);
+            Invalidate();
+        }
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.Button != MouseButtons.Left)
+        {
+            return;
+        }
+
+        keyboardFocusActive = false;
+        HitZone zone = HitTest(e.Location);
+        if (zone != pressedZone)
+        {
+            pressedZone = zone;
+            Invalidate();
+        }
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (e.Button != MouseButtons.Left)
+        {
+            return;
+        }
+
+        HitZone released = HitTest(e.Location);
+        HitZone target = pressedZone;
+        pressedZone = HitZone.None;
+        Invalidate();
+
+        if (target != HitZone.None && target == released)
+        {
+            ActivateZone(target);
+        }
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+        using (SolidBrush outerBrush = new SolidBrush(ColorOuterBlack))
+        {
+            g.FillRectangle(outerBrush, ClientRectangle);
+        }
+
+        RectangleF surfaceRect = new RectangleF(0.5f, 0.5f, ClientSize.Width - 1f, ClientSize.Height - 1f);
+        using (GraphicsPath surfacePath = MakeRoundedRect(surfaceRect, CornerRadius))
+        using (SolidBrush surfaceBrush = new SolidBrush(ColorSurface))
+        {
+            g.FillPath(surfaceBrush, surfacePath);
+            if (!dwmRounded)
+            {
+                using (Pen borderPen = new Pen(ColorBorder, 1f))
+                {
+                    g.DrawPath(borderPen, surfacePath);
+                }
+            }
+        }
+
+        UsageSnapshot snapshot = CurrentSnapshot;
+        DrawHeader(g, snapshot);
+        DrawProviderSelector(g);
+        DrawBody(g, snapshot);
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
-            CancelAskRequest();
-            CancelQuotaRequest();
+            CancelActiveRefresh();
+            refreshTimer.Tick -= OnPeriodicTick;
+            refreshTimer.Stop();
+            refreshTimer.Dispose();
+
             if (Region != null)
             {
                 Region.Dispose();
                 Region = null;
             }
+
             tip.Dispose();
-            headerFont.Dispose();
-            bodyFont.Dispose();
-            smallFont.Dispose();
-            boldSmallFont.Dispose();
-            monoSmallFont.Dispose();
+            titleFont.Dispose();
+            subtitleFont.Dispose();
+            segmentFont.Dispose();
+            segmentBoldFont.Dispose();
+            labelBoldFont.Dispose();
+            percentFont.Dispose();
+            captionFont.Dispose();
+            detailFont.Dispose();
         }
         base.Dispose(disposing);
     }
 
+    void OnPeriodicTick(object sender, EventArgs e)
+    {
+        if (!Visible || IsDisposed || Disposing)
+        {
+            refreshTimer.Stop();
+            return;
+        }
+
+        if (isRefreshing &&
+            string.Equals(inFlightProvider, currentProvider, StringComparison.Ordinal) &&
+            (DateTime.UtcNow - inFlightStartedUtc).TotalSeconds < StaleTickGuardSeconds)
+        {
+            return;
+        }
+
+        RefreshUsage();
+    }
+
+    void CancelActiveRefresh()
+    {
+        Interlocked.Increment(ref refreshGeneration);
+        isRefreshing = false;
+        inFlightProvider = null;
+
+        CancellationTokenSource cts = activeCts;
+        activeCts = null;
+        if (cts != null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    async void StartUsageRefresh()
+    {
+        CancelActiveRefresh();
+
+        CancellationTokenSource cts = new CancellationTokenSource();
+        CancellationToken token = cts.Token;
+        activeCts = cts;
+
+        long gen = Interlocked.Increment(ref refreshGeneration);
+        string provider = currentProvider;
+        isRefreshing = true;
+        inFlightProvider = provider;
+        inFlightStartedUtc = DateTime.UtcNow;
+        Invalidate();
+
+        try
+        {
+            Task<string> task = readQuotaAsyncFn(provider, token);
+            string raw = task == null ? null : await task;
+            if (IsDisposed || Disposing || gen != Interlocked.Read(ref refreshGeneration) || token.IsCancellationRequested)
+            {
+                return;
+            }
+
+            UsageSnapshot parsed = ParseUsageSnapshot(provider, raw, DateTime.Now);
+            snapshotCache[provider] = parsed;
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            if (IsDisposed || Disposing || gen != Interlocked.Read(ref refreshGeneration) || token.IsCancellationRequested)
+            {
+                return;
+            }
+
+            string detail = string.IsNullOrWhiteSpace(ex.Message)
+                ? GetDefaultUnavailableDetail(provider)
+                : NormalizeWhitespace(ex.Message);
+            snapshotCache[provider] = new UsageSnapshot
+            {
+                Provider = provider,
+                State = UsageViewState.Unavailable,
+                Items = new UsageBarItem[0],
+                StatusTitle = provider + " usage unavailable",
+                StatusDetail = detail,
+                UpdatedAtLocal = DateTime.Now,
+                RawText = ex.Message ?? string.Empty
+            };
+        }
+        finally
+        {
+            if (object.ReferenceEquals(activeCts, cts))
+            {
+                activeCts = null;
+            }
+            cts.Dispose();
+
+            if (!IsDisposed && !Disposing && gen == Interlocked.Read(ref refreshGeneration))
+            {
+                isRefreshing = false;
+                inFlightProvider = null;
+                Invalidate();
+                EventHandler handler = UsageUpdated;
+                if (handler != null)
+                {
+                    handler(this, EventArgs.Empty);
+                }
+            }
+        }
+    }
+
+    void DrawHeader(Graphics g, UsageSnapshot snapshot)
+    {
+        Rectangle titleRect = new Rectangle(OuterPadding, 11, 56, 24);
+        TextRenderer.DrawText(
+            g,
+            "Usage",
+            titleFont,
+            titleRect,
+            ColorTextPrimary,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+        string statusText;
+        Color statusColor;
+        if (isRefreshing && string.Equals(inFlightProvider, currentProvider, StringComparison.Ordinal))
+        {
+            statusText = "Syncing...";
+            statusColor = ColorAccent;
+        }
+        else if (snapshot.State != UsageViewState.Loading && snapshot.UpdatedAtLocal != DateTime.MinValue)
+        {
+            statusText = "Updated " + snapshot.UpdatedAtLocal.ToString("HH:mm", CultureInfo.InvariantCulture);
+            statusColor = ColorTextMuted;
+        }
+        else
+        {
+            statusText = currentProvider;
+            statusColor = ColorTextMuted;
+        }
+
+        Rectangle subRect = new Rectangle(64, 12, refreshButtonRect.Left - 72, 22);
+        TextRenderer.DrawText(
+            g,
+            statusText,
+            subtitleFont,
+            subRect,
+            statusColor,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+
+        DrawIconButton(g, refreshButtonRect, HitZone.RefreshButton, true);
+        DrawIconButton(g, closeButtonRect, HitZone.CloseButton, false);
+    }
+
+    void DrawIconButton(Graphics g, Rectangle rect, HitZone zone, bool isRefresh)
+    {
+        Color bg = ColorButtonBg;
+        if (pressedZone == zone)
+        {
+            bg = ColorButtonPressed;
+        }
+        else if (hoverZone == zone)
+        {
+            bg = ColorButtonHover;
+        }
+
+        bool focused = keyboardFocusActive && focusZone == zone;
+        Color border = focused ? ColorBorderStrong : ColorBorder;
+
+        using (GraphicsPath path = MakeRoundedRect(rect, 7f))
+        using (SolidBrush fill = new SolidBrush(bg))
+        using (Pen pen = new Pen(border, 1f))
+        {
+            g.FillPath(fill, path);
+            g.DrawPath(pen, path);
+        }
+
+        Color iconColor = hoverZone == zone || pressedZone == zone ? ColorTextPrimary : ColorTextSecondary;
+        float cx = rect.X + rect.Width * 0.5f;
+        float cy = rect.Y + rect.Height * 0.5f;
+
+        if (isRefresh)
+        {
+            using (Pen pen = new Pen(iconColor, 1.5f))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                RectangleF arcRect = new RectangleF(cx - 5f, cy - 5f, 10f, 10f);
+                g.DrawArc(pen, arcRect, -40f, 275f);
+
+                PointF tipPt = new PointF(cx + 3.8f, cy - 3.2f);
+                g.DrawLine(pen, tipPt.X - 3.2f, tipPt.Y - 0.3f, tipPt.X, tipPt.Y);
+                g.DrawLine(pen, tipPt.X + 0.4f, tipPt.Y - 3.2f, tipPt.X, tipPt.Y);
+            }
+        }
+        else
+        {
+            using (Pen pen = new Pen(iconColor, 1.6f))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                float r = 4f;
+                g.DrawLine(pen, cx - r, cy - r, cx + r, cy + r);
+                g.DrawLine(pen, cx + r, cy - r, cx - r, cy + r);
+            }
+        }
+    }
+
+    void DrawProviderSelector(Graphics g)
+    {
+        using (GraphicsPath trackPath = MakeRoundedRect(segmentTrackRect, 9f))
+        using (SolidBrush trackBrush = new SolidBrush(ColorSegmentTrack))
+        using (Pen trackPen = new Pen(ColorBorder, 1f))
+        {
+            g.FillPath(trackBrush, trackPath);
+            g.DrawPath(trackPen, trackPath);
+        }
+
+        for (int i = 0; i < Providers.Length; i++)
+        {
+            Rectangle pillRect = providerRects[i];
+            HitZone zone = (HitZone)((int)HitZone.Provider0 + i);
+            bool active = string.Equals(Providers[i], currentProvider, StringComparison.Ordinal);
+            bool hovered = hoverZone == zone;
+            bool focused = keyboardFocusActive && focusZone == zone;
+
+            if (active || hovered || focused)
+            {
+                Color pillBg = active ? ColorSegmentActive : ColorSegmentHover;
+                using (GraphicsPath pillPath = MakeRoundedRect(pillRect, 6f))
+                using (SolidBrush fill = new SolidBrush(pillBg))
+                {
+                    g.FillPath(fill, pillPath);
+                    if (active || focused)
+                    {
+                        using (Pen borderPen = new Pen(focused ? ColorAccent : ColorBorderStrong, 1f))
+                        {
+                            g.DrawPath(borderPen, pillPath);
+                        }
+                    }
+                }
+            }
+
+            Color textColor = active ? ColorTextPrimary : (hovered ? ColorTextSecondary : ColorTextMuted);
+            TextRenderer.DrawText(
+                g,
+                Providers[i],
+                active ? segmentBoldFont : segmentFont,
+                pillRect,
+                textColor,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
+    }
+
+    void DrawBody(Graphics g, UsageSnapshot snapshot)
+    {
+        if (snapshot.State == UsageViewState.Ready && snapshot.Items != null && snapshot.Items.Length > 0)
+        {
+            if (snapshot.Items.Length <= 2)
+            {
+                DrawStandardBars(g, snapshot.Items);
+            }
+            else
+            {
+                DrawCompactBars(g, snapshot.Items);
+            }
+            return;
+        }
+
+        if (snapshot.State == UsageViewState.Unlimited)
+        {
+            DrawUnlimitedCard(g, snapshot);
+            return;
+        }
+
+        if (snapshot.State == UsageViewState.Loading)
+        {
+            DrawLoadingCard(g, snapshot);
+            return;
+        }
+
+        DrawUnavailableCard(g, snapshot);
+    }
+
+    void DrawStandardBars(Graphics g, UsageBarItem[] items)
+    {
+        int count = items.Length;
+        if (count == 1)
+        {
+            Rectangle card = new Rectangle(bodyRect.X, bodyRect.Y + 30, bodyRect.Width, 68);
+            DrawSingleBarCard(g, card, items[0], true);
+            return;
+        }
+
+        const int gap = 8;
+        int cardHeight = (bodyRect.Height - gap) / 2;
+        for (int i = 0; i < 2; i++)
+        {
+            Rectangle card = new Rectangle(bodyRect.X, bodyRect.Y + i * (cardHeight + gap), bodyRect.Width, cardHeight);
+            DrawSingleBarCard(g, card, items[i], false);
+        }
+    }
+
+    void DrawSingleBarCard(Graphics g, Rectangle card, UsageBarItem item, bool extraRoom)
+    {
+        DrawCardFrame(g, card);
+
+        int padX = 12;
+        int innerW = card.Width - padX * 2;
+        int x = card.X + padX;
+        int topPad = extraRoom ? 11 : 8;
+
+        string title = FormatItemTitle(item);
+        string pctText = item.RemainingPercent.ToString(CultureInfo.InvariantCulture) + "% remaining";
+        Color barColor = GetHealthColor(item.RemainingPercent);
+
+        Rectangle labelRect = new Rectangle(x, card.Y + topPad, innerW - 108, 17);
+        Rectangle pctRect = new Rectangle(x + innerW - 106, card.Y + topPad, 106, 17);
+
+        TextRenderer.DrawText(
+            g,
+            title,
+            labelBoldFont,
+            labelRect,
+            ColorTextPrimary,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+
+        TextRenderer.DrawText(
+            g,
+            pctText,
+            percentFont,
+            pctRect,
+            ColorTextPrimary,
+            TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+        int barY = card.Y + topPad + (extraRoom ? 24 : 22);
+        RectangleF trackRect = new RectangleF(x, barY, innerW, 7f);
+        DrawProgressBar(g, trackRect, item.RemainingPercent, barColor);
+
+        string resetCaption = FormatResetCaption(item.ResetText);
+        Rectangle resetRect = new Rectangle(x, barY + 11, innerW, 15);
+        TextRenderer.DrawText(
+            g,
+            resetCaption,
+            captionFont,
+            resetRect,
+            ColorTextMuted,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+    }
+
+    void DrawCompactBars(Graphics g, UsageBarItem[] items)
+    {
+        DrawCardFrame(g, bodyRect);
+
+        int count = Math.Min(items.Length, 4);
+        int padX = 12;
+        int padY = 8;
+        int innerW = bodyRect.Width - padX * 2;
+        int innerH = bodyRect.Height - padY * 2;
+        int rowH = innerH / count;
+
+        for (int i = 0; i < count; i++)
+        {
+            UsageBarItem item = items[i];
+            int rowY = bodyRect.Y + padY + i * rowH;
+            int x = bodyRect.X + padX;
+
+            string title = FormatItemTitle(item);
+            string right = string.IsNullOrEmpty(item.ResetText)
+                ? (item.RemainingPercent.ToString(CultureInfo.InvariantCulture) + "% left")
+                : (item.RemainingPercent.ToString(CultureInfo.InvariantCulture) + "% · " + FormatResetShort(item.ResetText));
+
+            Rectangle leftRect = new Rectangle(x, rowY, innerW - 110, 15);
+            Rectangle rightRect = new Rectangle(x + innerW - 108, rowY, 108, 15);
+
+            TextRenderer.DrawText(
+                g,
+                title,
+                segmentBoldFont,
+                leftRect,
+                ColorTextPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+
+            TextRenderer.DrawText(
+                g,
+                right,
+                captionFont,
+                rightRect,
+                ColorTextSecondary,
+                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+            RectangleF trackRect = new RectangleF(x, rowY + 18f, innerW, 5f);
+            DrawProgressBar(g, trackRect, item.RemainingPercent, GetHealthColor(item.RemainingPercent));
+        }
+    }
+
+    void DrawUnlimitedCard(Graphics g, UsageSnapshot snapshot)
+    {
+        DrawCardFrame(g, bodyRect);
+
+        Rectangle titleRect = new Rectangle(bodyRect.X + 14, bodyRect.Y + 26, bodyRect.Width - 28, 22);
+        TextRenderer.DrawText(
+            g,
+            "Unlimited",
+            titleFont,
+            titleRect,
+            ColorHealthy,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+        RectangleF barRect = new RectangleF(bodyRect.X + 46, bodyRect.Y + 58, bodyRect.Width - 92, 7f);
+        DrawProgressBar(g, barRect, 100, ColorHealthy);
+
+        Rectangle detailRect = new Rectangle(bodyRect.X + 18, bodyRect.Y + 76, bodyRect.Width - 36, 36);
+        TextRenderer.DrawText(
+            g,
+            snapshot.StatusDetail,
+            detailFont,
+            detailRect,
+            ColorTextSecondary,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.WordBreak);
+    }
+
+    void DrawLoadingCard(Graphics g, UsageSnapshot snapshot)
+    {
+        DrawCardFrame(g, bodyRect);
+
+        int x = bodyRect.X + 16;
+        int w = bodyRect.Width - 32;
+        using (SolidBrush skeleton = new SolidBrush(Color.FromArgb(30, 30, 37)))
+        {
+            using (GraphicsPath p1 = MakeRoundedRect(new RectangleF(x, bodyRect.Y + 26, w * 0.45f, 10f), 5f))
+                g.FillPath(skeleton, p1);
+            using (GraphicsPath p2 = MakeRoundedRect(new RectangleF(x, bodyRect.Y + 44, w, 7f), 3.5f))
+                g.FillPath(skeleton, p2);
+            using (GraphicsPath p3 = MakeRoundedRect(new RectangleF(x, bodyRect.Y + 68, w * 0.35f, 10f), 5f))
+                g.FillPath(skeleton, p3);
+        }
+
+        Rectangle labelRect = new Rectangle(bodyRect.X + 16, bodyRect.Y + 92, bodyRect.Width - 32, 22);
+        TextRenderer.DrawText(
+            g,
+            "Checking " + snapshot.Provider + " usage...",
+            detailFont,
+            labelRect,
+            ColorTextMuted,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+    }
+
+    void DrawUnavailableCard(Graphics g, UsageSnapshot snapshot)
+    {
+        DrawCardFrame(g, bodyRect);
+
+        float cx = bodyRect.X + bodyRect.Width * 0.5f;
+        float badgeY = bodyRect.Y + 22f;
+        RectangleF badgeRect = new RectangleF(cx - 12f, badgeY, 24f, 24f);
+        using (SolidBrush badgeBg = new SolidBrush(ColorSegmentActive))
+        using (Pen badgeBorder = new Pen(ColorBorderStrong, 1f))
+        {
+            g.FillEllipse(badgeBg, badgeRect);
+            g.DrawEllipse(badgeBorder, badgeRect);
+        }
+        TextRenderer.DrawText(
+            g,
+            "!",
+            labelBoldFont,
+            Rectangle.Round(badgeRect),
+            ColorTextSecondary,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+        string title = string.IsNullOrEmpty(snapshot.StatusTitle) ? (snapshot.Provider + " usage unavailable") : snapshot.StatusTitle;
+        Rectangle titleRect = new Rectangle(bodyRect.X + 16, bodyRect.Y + 52, bodyRect.Width - 32, 20);
+        TextRenderer.DrawText(
+            g,
+            title,
+            labelBoldFont,
+            titleRect,
+            ColorTextPrimary,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+
+        string detail = string.IsNullOrEmpty(snapshot.StatusDetail) ? GetDefaultUnavailableDetail(snapshot.Provider) : snapshot.StatusDetail;
+        Rectangle detailRect = new Rectangle(bodyRect.X + 18, bodyRect.Y + 76, bodyRect.Width - 36, 44);
+        TextRenderer.DrawText(
+            g,
+            detail,
+            detailFont,
+            detailRect,
+            ColorTextSecondary,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.WordBreak);
+    }
+
+    static void DrawCardFrame(Graphics g, Rectangle card)
+    {
+        using (GraphicsPath path = MakeRoundedRect(card, 10f))
+        using (SolidBrush fill = new SolidBrush(ColorCardBg))
+        using (Pen border = new Pen(ColorBorder, 1f))
+        {
+            g.FillPath(fill, path);
+            g.DrawPath(border, path);
+        }
+    }
+
+    static void DrawProgressBar(Graphics g, RectangleF trackRect, int percent, Color fillColor)
+    {
+        float radius = trackRect.Height * 0.5f;
+        using (GraphicsPath trackPath = MakeRoundedRect(trackRect, radius))
+        using (SolidBrush trackBrush = new SolidBrush(ColorBarTrack))
+        {
+            g.FillPath(trackBrush, trackPath);
+        }
+
+        int clamped = Math.Max(0, Math.Min(100, percent));
+        if (clamped <= 0)
+        {
+            return;
+        }
+
+        float fillW = trackRect.Width * (clamped / 100f);
+        float minVisibleW = trackRect.Height;
+        if (fillW < minVisibleW)
+        {
+            fillW = minVisibleW;
+        }
+        if (fillW > trackRect.Width)
+        {
+            fillW = trackRect.Width;
+        }
+
+        RectangleF fillRect = new RectangleF(trackRect.X, trackRect.Y, fillW, trackRect.Height);
+        using (GraphicsPath fillPath = MakeRoundedRect(fillRect, radius))
+        using (SolidBrush fillBrush = new SolidBrush(fillColor))
+        {
+            g.FillPath(fillBrush, fillPath);
+        }
+    }
+
+    static Color GetHealthColor(int remainingPercent)
+    {
+        if (remainingPercent <= 20)
+        {
+            return ColorCritical;
+        }
+        if (remainingPercent <= 49)
+        {
+            return ColorWarning;
+        }
+        return ColorHealthy;
+    }
+
+    static string FormatItemTitle(UsageBarItem item)
+    {
+        string label = item.Label ?? string.Empty;
+        if (string.Equals(label, "5h", StringComparison.OrdinalIgnoreCase))
+        {
+            label = "5h window";
+        }
+        else if (string.Equals(label, "week", StringComparison.OrdinalIgnoreCase))
+        {
+            label = "Weekly";
+        }
+
+        if (!string.IsNullOrEmpty(item.Group) && !string.IsNullOrEmpty(label))
+        {
+            return item.Group + " · " + label;
+        }
+        if (!string.IsNullOrEmpty(item.Group))
+        {
+            return item.Group;
+        }
+        return string.IsNullOrEmpty(label) ? "Quota" : label;
+    }
+
+    static string FormatResetCaption(string resetText)
+    {
+        if (string.IsNullOrWhiteSpace(resetText))
+        {
+            return "Reset time unavailable";
+        }
+        if (string.Equals(resetText.Trim(), "now", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Resets now";
+        }
+        return "Resets in " + resetText.Trim();
+    }
+
+    static string FormatResetShort(string resetText)
+    {
+        if (string.IsNullOrWhiteSpace(resetText))
+        {
+            return string.Empty;
+        }
+        if (string.Equals(resetText.Trim(), "now", StringComparison.OrdinalIgnoreCase))
+        {
+            return "now";
+        }
+        return "in " + resetText.Trim();
+    }
+
+    static Rectangle[] BuildProviderRects(Rectangle track)
+    {
+        const int pad = 3;
+        const int gap = 2;
+        int innerX = track.X + pad;
+        int innerY = track.Y + pad;
+        int innerH = track.Height - pad * 2;
+        int[] widths = new int[] { 68, 94, 70, 70 };
+        Rectangle[] rects = new Rectangle[Providers.Length];
+        int x = innerX;
+        for (int i = 0; i < Providers.Length; i++)
+        {
+            rects[i] = new Rectangle(x, innerY, widths[i], innerH);
+            x += widths[i] + gap;
+        }
+        return rects;
+    }
+
+    HitZone HitTest(Point pt)
+    {
+        if (refreshButtonRect.Contains(pt))
+        {
+            return HitZone.RefreshButton;
+        }
+        if (closeButtonRect.Contains(pt))
+        {
+            return HitZone.CloseButton;
+        }
+        for (int i = 0; i < providerRects.Length; i++)
+        {
+            if (providerRects[i].Contains(pt))
+            {
+                return (HitZone)((int)HitZone.Provider0 + i);
+            }
+        }
+        return HitZone.None;
+    }
+
+    void ActivateZone(HitZone zone)
+    {
+        if (zone == HitZone.CloseButton)
+        {
+            Hide();
+            return;
+        }
+        if (zone == HitZone.RefreshButton)
+        {
+            RefreshUsage();
+            return;
+        }
+        int idx = (int)zone - (int)HitZone.Provider0;
+        if (idx >= 0 && idx < Providers.Length)
+        {
+            SelectProvider(Providers[idx]);
+        }
+    }
+
+    void MoveProviderSelection(int delta)
+    {
+        int currentIndex = 0;
+        for (int i = 0; i < Providers.Length; i++)
+        {
+            if (string.Equals(Providers[i], currentProvider, StringComparison.Ordinal))
+            {
+                currentIndex = i;
+                break;
+            }
+        }
+
+        int nextIndex = (currentIndex + delta + Providers.Length) % Providers.Length;
+        SelectProvider(Providers[nextIndex]);
+    }
+
+    void CycleKeyboardFocus(int delta)
+    {
+        HitZone[] order = new HitZone[]
+        {
+            HitZone.Provider0,
+            HitZone.Provider1,
+            HitZone.Provider2,
+            HitZone.Provider3,
+            HitZone.RefreshButton,
+            HitZone.CloseButton
+        };
+
+        keyboardFocusActive = true;
+        int idx = Array.IndexOf(order, focusZone);
+        if (idx < 0)
+        {
+            focusZone = delta >= 0 ? order[0] : order[order.Length - 1];
+        }
+        else
+        {
+            focusZone = order[(idx + delta + order.Length) % order.Length];
+        }
+        Invalidate();
+    }
+
+    void UpdateToolTipForZone(HitZone zone)
+    {
+        if (zone == HitZone.RefreshButton)
+        {
+            UpdateToolTip("Refresh usage (F5)");
+        }
+        else if (zone == HitZone.CloseButton)
+        {
+            UpdateToolTip("Hide (Esc)");
+        }
+        else
+        {
+            UpdateToolTip(string.Empty);
+        }
+    }
+
+    void UpdateToolTip(string text)
+    {
+        string next = text ?? string.Empty;
+        if (string.Equals(next, lastToolTipText, StringComparison.Ordinal))
+        {
+            return;
+        }
+        lastToolTipText = next;
+        tip.SetToolTip(this, next);
+    }
+
     void ApplyWindowRounding()
     {
-        if (!IsHandleCreated || IsDisposed) return;
+        if (!IsHandleCreated || IsDisposed)
+        {
+            return;
+        }
 
         dwmRounded = false;
         try
@@ -596,7 +1190,10 @@ internal sealed class ChatPanel : Form
         {
             Region old = Region;
             Region = new Region(path);
-            if (old != null) old.Dispose();
+            if (old != null)
+            {
+                old.Dispose();
+            }
         }
     }
 
@@ -617,540 +1214,218 @@ internal sealed class ChatPanel : Form
         return path;
     }
 
-    Button CreateSubtleButton(string text, int width, int height)
+    static UsageSnapshot CreateLoadingSnapshot(string provider)
     {
-        Button b = new Button
+        return new UsageSnapshot
         {
-            Text = text,
-            FlatStyle = FlatStyle.Flat,
-            BackColor = ColorSurfaceRaised,
-            ForeColor = ColorTextPrimary,
-            Font = smallFont,
-            Size = new Size(width, height),
-            TextAlign = ContentAlignment.MiddleCenter,
-            UseVisualStyleBackColor = false,
-            Cursor = Cursors.Hand
+            Provider = provider,
+            State = UsageViewState.Loading,
+            Items = new UsageBarItem[0],
+            StatusTitle = string.Empty,
+            StatusDetail = string.Empty,
+            UpdatedAtLocal = DateTime.MinValue,
+            RawText = string.Empty
         };
-        b.FlatAppearance.BorderSize = 1;
-        b.FlatAppearance.BorderColor = ColorBorder;
-        b.FlatAppearance.MouseOverBackColor = ColorButtonHover;
-        b.FlatAppearance.MouseDownBackColor = ColorBorder;
-        return b;
     }
 
-    void ApplyModelCueBanner()
+    internal static UsageSnapshot ParseUsageSnapshot(string provider, string rawText, DateTime nowLocal)
     {
-        if (modelBox.IsHandleCreated)
-            SendMessage(modelBox.Handle, EmSetCueBanner, (IntPtr)1, "Model override (optional)");
-    }
+        string normalizedProvider = NormalizeProvider(provider);
+        string cleaned = NormalizeWhitespace(rawText);
 
-    void DrawBottomDivider(object sender, PaintEventArgs e)
-    {
-        Control c = sender as Control;
-        if (c == null) return;
-        using (Pen p = new Pen(ColorDivider, 1f))
-            e.Graphics.DrawLine(p, 0, c.Height - 1, c.Width, c.Height - 1);
-    }
-
-    void DrawTopDivider(object sender, PaintEventArgs e)
-    {
-        Control c = sender as Control;
-        if (c == null) return;
-        using (Pen p = new Pen(ColorDivider, 1f))
-            e.Graphics.DrawLine(p, 0, 0, c.Width, 0);
-    }
-
-    void DrawControlBorder(object sender, PaintEventArgs e)
-    {
-        Control c = sender as Control;
-        if (c == null) return;
-        using (Pen p = new Pen(ColorBorder, 1f))
-            e.Graphics.DrawRectangle(p, 0, 0, c.Width - 1, c.Height - 1);
-    }
-
-    void OnDrawProviderItem(object sender, DrawItemEventArgs e)
-    {
-        if (e.Index < 0 || e.Index >= providerCombo.Items.Count) return;
-        bool selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
-        Color bg = selected ? ColorButtonHover : ColorInputBg;
-        using (Brush back = new SolidBrush(bg))
-            e.Graphics.FillRectangle(back, e.Bounds);
-
-        string text = providerCombo.Items[e.Index].ToString();
-        TextRenderer.DrawText(
-            e.Graphics,
-            text,
-            bodyFont,
-            new Rectangle(e.Bounds.X + 6, e.Bounds.Y, Math.Max(1, e.Bounds.Width - 8), e.Bounds.Height),
-            ColorTextPrimary,
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
-    }
-
-    void OnProviderChanged(object sender, EventArgs e)
-    {
-        string next = NormalizeProvider(providerCombo.SelectedItem as string);
-        if (string.Equals(next, currentProvider, StringComparison.Ordinal)) return;
-
-        currentProvider = next;
-        ResetSession();
-        if (Visible)
+        if (string.IsNullOrEmpty(cleaned) ||
+            string.Equals(cleaned, "Usage unavailable", StringComparison.OrdinalIgnoreCase))
         {
-            quotaDirtyOnShow = false;
-            RefreshAllProviderData();
-        }
-        else
-        {
-            quotaDirtyOnShow = true;
-            RefreshInstallStatus();
-        }
-    }
-
-    void OnModelChanged(object sender, EventArgs e)
-    {
-        string next = (modelBox.Text ?? string.Empty).Trim();
-        if (string.Equals(next, currentModel, StringComparison.Ordinal)) return;
-
-        currentModel = next;
-        ResetSession();
-    }
-
-    void ChooseWorkspaceFolder()
-    {
-        EnsureDefaultScratchExists();
-        modalDialogOpen = true;
-        try
-        {
-            using (FolderBrowserDialog dlg = new FolderBrowserDialog())
+            return new UsageSnapshot
             {
-                dlg.Description = "Choose workspace folder for Mini Codex";
-                dlg.ShowNewFolderButton = true;
-                if (Directory.Exists(currentFolder))
-                    dlg.SelectedPath = currentFolder;
+                Provider = normalizedProvider,
+                State = UsageViewState.Unavailable,
+                Items = new UsageBarItem[0],
+                StatusTitle = normalizedProvider + " usage unavailable",
+                StatusDetail = GetDefaultUnavailableDetail(normalizedProvider),
+                UpdatedAtLocal = nowLocal,
+                RawText = rawText ?? string.Empty
+            };
+        }
 
-                if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
+        if (string.Equals(cleaned, "Unlimited", StringComparison.OrdinalIgnoreCase))
+        {
+            return new UsageSnapshot
+            {
+                Provider = normalizedProvider,
+                State = UsageViewState.Unlimited,
+                Items = new UsageBarItem[0],
+                StatusTitle = "Unlimited",
+                StatusDetail = "No active rate-limit window reported for " + normalizedProvider + ".",
+                UpdatedAtLocal = nowLocal,
+                RawText = rawText ?? string.Empty
+            };
+        }
+
+        List<UsageBarItem> items = new List<UsageBarItem>(4);
+        string[] groupSegments = cleaned.Split('|');
+        for (int g = 0; g < groupSegments.Length; g++)
+        {
+            string segment = groupSegments[g].Trim();
+            if (segment.Length == 0)
+            {
+                continue;
+            }
+
+            string groupName = string.Empty;
+            string windowsPart = segment;
+            int colonIdx = segment.IndexOf(':');
+            if (colonIdx > 0 && colonIdx + 1 < segment.Length)
+            {
+                string candidateGroup = segment.Substring(0, colonIdx).Trim();
+                string candidateRest = segment.Substring(colonIdx + 1).Trim();
+                List<UsageBarItem> probe = new List<UsageBarItem>();
+                ParseWindowList(candidateRest, candidateGroup, probe);
+                if (probe.Count > 0)
                 {
-                    string chosen = Path.GetFullPath(dlg.SelectedPath);
-                    if (!string.Equals(chosen, currentFolder, StringComparison.OrdinalIgnoreCase))
-                    {
-                        currentFolder = chosen;
-                        UpdateFolderLabel();
-                        ResetSession();
-                    }
+                    items.AddRange(probe);
+                    continue;
                 }
             }
-        }
-        finally
-        {
-            modalDialogOpen = false;
-        }
-    }
 
-    void EnsureDefaultScratchExists()
-    {
-        if (string.Equals(currentFolder, defaultScratchFolder, StringComparison.OrdinalIgnoreCase))
+            ParseWindowList(windowsPart, groupName, items);
+        }
+
+        if (items.Count > 0)
         {
-            try
+            return new UsageSnapshot
             {
-                Directory.CreateDirectory(defaultScratchFolder);
-            }
-            catch
+                Provider = normalizedProvider,
+                State = UsageViewState.Ready,
+                Items = items.ToArray(),
+                StatusTitle = string.Empty,
+                StatusDetail = string.Empty,
+                UpdatedAtLocal = nowLocal,
+                RawText = rawText ?? string.Empty
+            };
+        }
+
+        return new UsageSnapshot
+        {
+            Provider = normalizedProvider,
+            State = UsageViewState.Unavailable,
+            Items = new UsageBarItem[0],
+            StatusTitle = normalizedProvider + " usage unavailable",
+            StatusDetail = cleaned,
+            UpdatedAtLocal = nowLocal,
+            RawText = rawText ?? string.Empty
+        };
+    }
+
+    static void ParseWindowList(string windowsPart, string groupName, List<UsageBarItem> output)
+    {
+        if (string.IsNullOrWhiteSpace(windowsPart))
+        {
+            return;
+        }
+
+        string[] parts = windowsPart.Split(',');
+        for (int i = 0; i < parts.Length; i++)
+        {
+            UsageBarItem item;
+            if (TryParseWindowToken(parts[i], groupName, out item))
             {
+                output.Add(item);
             }
         }
     }
 
-    void UpdateFolderLabel()
+    static bool TryParseWindowToken(string rawToken, string groupName, out UsageBarItem item)
     {
-        bool isScratch = string.Equals(currentFolder, defaultScratchFolder, StringComparison.OrdinalIgnoreCase);
-        string leaf = Path.GetFileName(currentFolder.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-        if (string.IsNullOrWhiteSpace(leaf)) leaf = currentFolder;
-        folderLabel.Text = isScratch ? "Workspace: Scratch (private)" : "Workspace: " + leaf;
-        tip.SetToolTip(folderLabel, currentFolder);
-    }
-
-    void StartNewSession()
-    {
-        ResetSession();
-        transcriptBox.Clear();
-        transcriptHasEntries = false;
-        emptyTranscriptLabel.Visible = true;
-        lastTurnUsage = string.Empty;
-        turnUsageLabel.Text = "Turn usage: —";
-        tip.SetToolTip(turnUsageLabel, string.Empty);
-        UpdateUiState();
-        FocusPrompt();
-    }
-
-    void ResetSession()
-    {
-        sessionId = null;
-        if (state == PanelState.Busy)
+        item = new UsageBarItem();
+        if (string.IsNullOrWhiteSpace(rawToken))
         {
-            CancelAskRequest();
-            state = PanelState.Idle;
-            AppendTranscriptBlock("System", "Previous request cancelled due to configuration change.", ColorTextMuted, false);
-        }
-        UpdateUiState();
-    }
-
-    void RefreshAllProviderData()
-    {
-        RefreshInstallStatus();
-        StartQuotaRefresh();
-    }
-
-    void RefreshInstallStatus()
-    {
-        bool installed = false;
-        try
-        {
-            installed = isInstalledFn(currentProvider);
-        }
-        catch
-        {
-            installed = false;
+            return false;
         }
 
-        providerInstalled = installed;
-        if (!installed)
+        string s = rawToken.Trim();
+        int pctIdx = s.IndexOf('%');
+        if (pctIdx <= 0)
         {
-            installLabel.Text = GetInstallGuidance(currentProvider);
-            installBanner.Visible = true;
+            return false;
         }
-        else
+
+        int numStart = pctIdx - 1;
+        while (numStart >= 0 && char.IsDigit(s[numStart]))
         {
-            installLabel.Text = string.Empty;
-            installBanner.Visible = false;
+            numStart--;
         }
-        UpdateUiState();
+        numStart++;
+
+        if (numStart >= pctIdx)
+        {
+            return false;
+        }
+
+        int pct;
+        if (!int.TryParse(s.Substring(numStart, pctIdx - numStart), NumberStyles.Integer, CultureInfo.InvariantCulture, out pct))
+        {
+            return false;
+        }
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+
+        string label = s.Substring(0, numStart).Trim();
+        string resetText = string.Empty;
+        string tail = s.Substring(pctIdx + 1).Trim();
+        if (tail.StartsWith("(", StringComparison.Ordinal))
+        {
+            int closeIdx = tail.IndexOf(')');
+            if (closeIdx > 1)
+            {
+                resetText = tail.Substring(1, closeIdx - 1).Trim();
+            }
+        }
+
+        item.Group = groupName ?? string.Empty;
+        item.Label = label;
+        item.RemainingPercent = pct;
+        item.ResetText = resetText;
+        return true;
     }
 
-    static string GetInstallGuidance(string provider)
+    static string GetDefaultUnavailableDetail(string provider)
     {
-        if (string.Equals(provider, "Claude", StringComparison.OrdinalIgnoreCase))
-            return "Claude CLI was not found. Install Claude Code CLI and sign in via terminal (claude auth login), then click Refresh.";
-        if (string.Equals(provider, "Gemini", StringComparison.OrdinalIgnoreCase))
-            return "Gemini CLI was not found. Install Gemini CLI and complete sign-in in a terminal, then click Refresh.";
+        if (string.Equals(provider, "Claude", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(provider, "Gemini", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Usage polling is not supported for " + provider + " yet.";
+        }
         if (string.Equals(provider, "Antigravity", StringComparison.OrdinalIgnoreCase))
-            return "Antigravity CLI was not found. Install Antigravity CLI and complete sign-in in a terminal, then click Refresh.";
-        return "Codex CLI was not found. Install Codex CLI and sign in via terminal (codex login), then click Refresh.";
-    }
-
-    void CancelQuotaRequest()
-    {
-        Interlocked.Increment(ref quotaGeneration);
-        if (quotaCts != null)
         {
-            try { quotaCts.Cancel(); } catch { }
-            quotaCts = null;
+            return "Antigravity CLI (agy) may be missing or require sign-in.";
         }
+        return "Codex CLI may be missing or require sign-in (codex login).";
     }
 
-    async void StartQuotaRefresh()
+    static string NormalizeProvider(string provider)
     {
-        CancelQuotaRequest();
-        CancellationTokenSource cts = new CancellationTokenSource();
-        CancellationToken token = cts.Token;
-        quotaCts = cts;
-        long gen = Interlocked.Increment(ref quotaGeneration);
-        string provider = currentProvider;
-
-        quotaLabel.Text = "Account (" + provider + "): Checking...";
-        quotaLabel.ForeColor = ColorTextMuted;
-        tip.SetToolTip(quotaLabel, string.Empty);
-
-        try
+        if (!string.IsNullOrWhiteSpace(provider))
         {
-            Task<string> task = readQuotaAsyncFn(provider, token);
-            string quotaText = task == null ? null : await task;
-            if (IsDisposed || Disposing || gen != Interlocked.Read(ref quotaGeneration) || token.IsCancellationRequested)
-                return;
-
-            string cleaned = NormalizeSingleLine(quotaText);
-            if (string.IsNullOrWhiteSpace(cleaned))
+            string trimmed = provider.Trim();
+            for (int i = 0; i < Providers.Length; i++)
             {
-                quotaLabel.Text = "Account (" + provider + "): Unavailable";
-                quotaLabel.ForeColor = ColorTextMuted;
-                tip.SetToolTip(quotaLabel, "No account quota or reset data was reported by this CLI.");
-            }
-            else
-            {
-                quotaLabel.Text = "Account: " + cleaned;
-                quotaLabel.ForeColor = ColorTextSecondary;
-                tip.SetToolTip(quotaLabel, quotaText.Trim());
-            }
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception ex)
-        {
-            if (IsDisposed || Disposing || gen != Interlocked.Read(ref quotaGeneration) || token.IsCancellationRequested)
-                return;
-
-            string detail = NormalizeSingleLine(ex.Message);
-            quotaLabel.Text = string.IsNullOrWhiteSpace(detail)
-                ? "Account (" + provider + "): Unavailable"
-                : "Account: " + detail;
-            quotaLabel.ForeColor = ColorTextMuted;
-            tip.SetToolTip(quotaLabel, ex.Message ?? string.Empty);
-        }
-        finally
-        {
-            if (object.ReferenceEquals(quotaCts, cts))
-                quotaCts = null;
-            cts.Dispose();
-        }
-    }
-
-    void CancelAskRequest()
-    {
-        Interlocked.Increment(ref askGeneration);
-        if (askCts != null)
-        {
-            try { askCts.Cancel(); } catch { }
-            askCts = null;
-        }
-    }
-
-    void OnModelKeyDown(object sender, KeyEventArgs e)
-    {
-        if (e.Control && e.KeyCode == Keys.A)
-        {
-            modelBox.SelectAll();
-            e.SuppressKeyPress = true;
-            e.Handled = true;
-        }
-    }
-
-    void OnPromptKeyDown(object sender, KeyEventArgs e)
-    {
-        if (e.Control && e.KeyCode == Keys.A)
-        {
-            promptBox.SelectAll();
-            e.SuppressKeyPress = true;
-            e.Handled = true;
-            return;
-        }
-
-        if (e.KeyCode == Keys.Enter && !e.Shift && !e.Control && !e.Alt)
-        {
-            e.SuppressKeyPress = true;
-            e.Handled = true;
-            if (state == PanelState.Idle)
-                SendPromptAsync();
-        }
-    }
-
-    void OnSendOrCancelClicked()
-    {
-        if (state == PanelState.Busy)
-        {
-            CancelAskRequest();
-            state = PanelState.Idle;
-            AppendTranscriptBlock("System", "Request cancelled.", ColorTextMuted, false);
-            UpdateUiState();
-            FocusPrompt();
-            return;
-        }
-
-        SendPromptAsync();
-    }
-
-    async void SendPromptAsync()
-    {
-        if (state == PanelState.Busy) return;
-
-        string prompt = (promptBox.Text ?? string.Empty).Trim();
-        if (string.IsNullOrWhiteSpace(prompt))
-        {
-            FocusPrompt();
-            return;
-        }
-
-        RefreshInstallStatus();
-        if (!providerInstalled)
-        {
-            AppendTranscriptBlock("Notice", GetInstallGuidance(currentProvider), ColorErrorText, false);
-            return;
-        }
-
-        EnsureDefaultScratchExists();
-
-        promptBox.Clear();
-        UpdatePromptPlaceholder();
-
-        AppendTranscriptBlock("You", prompt, ColorTextPrimary, false);
-
-        CancelAskRequest();
-        CancellationTokenSource cts = new CancellationTokenSource();
-        CancellationToken token = cts.Token;
-        askCts = cts;
-        long gen = Interlocked.Increment(ref askGeneration);
-
-        string provider = currentProvider;
-        string model = currentModel;
-        string folder = currentFolder;
-        string reqSessionId = sessionId;
-
-        state = PanelState.Busy;
-        UpdateUiState();
-
-        try
-        {
-            Task<MiniReply> task = askAsyncFn(provider, model, folder, prompt, reqSessionId, token);
-            MiniReply reply = task == null ? null : await task;
-            if (IsDisposed || Disposing || gen != Interlocked.Read(ref askGeneration) || token.IsCancellationRequested)
-                return;
-
-            if (reply == null)
-            {
-                AppendTranscriptBlock(provider, "No response returned.", ColorErrorText, false);
-            }
-            else
-            {
-                if (!string.IsNullOrWhiteSpace(reply.SessionId))
-                    sessionId = reply.SessionId.Trim();
-
-                string replyText = string.IsNullOrWhiteSpace(reply.Text) ? "(empty response)" : reply.Text.TrimEnd();
-                AppendTranscriptBlock(provider, replyText, ColorTextPrimary, false);
-
-                if (!string.IsNullOrWhiteSpace(reply.Usage))
+                if (string.Equals(Providers[i], trimmed, StringComparison.OrdinalIgnoreCase))
                 {
-                    string usageClean = NormalizeSingleLine(reply.Usage);
-                    lastTurnUsage = usageClean;
-                    turnUsageLabel.Text = "Turn usage: " + usageClean;
-                    tip.SetToolTip(turnUsageLabel, reply.Usage.Trim());
-                    AppendUsageNote(usageClean);
-                }
-                else
-                {
-                    lastTurnUsage = string.Empty;
-                    turnUsageLabel.Text = "Turn usage: —";
-                    tip.SetToolTip(turnUsageLabel, string.Empty);
+                    return Providers[i];
                 }
             }
         }
-        catch (OperationCanceledException)
+        return Providers[0];
+    }
+
+    static string NormalizeWhitespace(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
         {
-            if (!IsDisposed && !Disposing && gen == Interlocked.Read(ref askGeneration))
-                AppendTranscriptBlock("System", "Request cancelled.", ColorTextMuted, false);
+            return string.Empty;
         }
-        catch (Exception ex)
-        {
-            if (IsDisposed || Disposing || gen != Interlocked.Read(ref askGeneration) || token.IsCancellationRequested)
-                return;
-
-            string msg = string.IsNullOrWhiteSpace(ex.Message) ? "Request failed." : ex.Message.Trim();
-            AppendTranscriptBlock(provider + " error", msg + "\r\nCheck CLI login/installation or click Refresh.", ColorErrorText, false);
-            RefreshInstallStatus();
-        }
-        finally
-        {
-            if (object.ReferenceEquals(askCts, cts))
-                askCts = null;
-            cts.Dispose();
-
-            if (!IsDisposed && !Disposing && gen == Interlocked.Read(ref askGeneration))
-            {
-                state = PanelState.Idle;
-                UpdateUiState();
-                FocusPrompt();
-            }
-        }
-    }
-
-    void AppendTranscriptBlock(string speaker, string message, Color messageColor, bool mutedHeader)
-    {
-        if (!transcriptHasEntries)
-        {
-            transcriptHasEntries = true;
-            emptyTranscriptLabel.Visible = false;
-        }
-
-        if (transcriptBox.TextLength > 0)
-            AppendStyled("\r\n", ColorTextPrimary, bodyFont);
-
-        AppendStyled(speaker + "\r\n", mutedHeader ? ColorTextMuted : ColorTextSecondary, boldSmallFont);
-        AppendStyled((message ?? string.Empty) + "\r\n", messageColor, bodyFont);
-        ScrollTranscriptToEnd();
-    }
-
-    void AppendUsageNote(string usage)
-    {
-        AppendStyled("Usage: " + usage + "\r\n", ColorTextMuted, monoSmallFont);
-        ScrollTranscriptToEnd();
-    }
-
-    void AppendStyled(string text, Color color, Font font)
-    {
-        transcriptBox.SelectionStart = transcriptBox.TextLength;
-        transcriptBox.SelectionLength = 0;
-        transcriptBox.SelectionColor = color;
-        transcriptBox.SelectionFont = font;
-        transcriptBox.AppendText(text);
-    }
-
-    void ScrollTranscriptToEnd()
-    {
-        transcriptBox.SelectionStart = transcriptBox.TextLength;
-        transcriptBox.ScrollToCaret();
-    }
-
-    static string NormalizeSingleLine(string raw)
-    {
-        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
-        string[] lines = raw.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
-        string joined = string.Empty;
-        for (int i = 0; i < lines.Length; i++)
-        {
-            string part = lines[i].Trim();
-            if (part.Length == 0) continue;
-            joined = joined.Length == 0 ? part : joined + " · " + part;
-        }
-        return joined;
-    }
-
-    void UpdatePromptPlaceholder()
-    {
-        promptPlaceholderLabel.Visible = string.IsNullOrEmpty(promptBox.Text);
-    }
-
-    void FocusPrompt()
-    {
-        if (Visible && promptBox.Enabled && promptBox.CanFocus)
-            promptBox.Focus();
-    }
-
-    void UpdateUiState()
-    {
-        bool busy = state == PanelState.Busy;
-        providerCombo.Enabled = !busy;
-        modelBox.Enabled = !busy;
-        folderButton.Enabled = !busy;
-        newButton.Enabled = !busy;
-
-        if (busy)
-        {
-            sendCancelButton.Text = "Cancel";
-            sendCancelButton.AccessibleName = "Cancel request";
-            sendCancelButton.BackColor = ColorSurfaceRaised;
-            sendCancelButton.ForeColor = ColorTextPrimary;
-            sendCancelButton.FlatAppearance.BorderColor = ColorBorder;
-            sendCancelButton.FlatAppearance.MouseOverBackColor = ColorButtonHover;
-            sendCancelButton.Enabled = true;
-        }
-        else
-        {
-            bool hasPrompt = !string.IsNullOrWhiteSpace(promptBox.Text);
-            bool canSend = providerInstalled && hasPrompt;
-            sendCancelButton.Text = "Send";
-            sendCancelButton.AccessibleName = "Send prompt";
-            sendCancelButton.BackColor = canSend ? ColorPrimaryButtonBg : ColorSurfaceRaised;
-            sendCancelButton.ForeColor = canSend ? ColorPrimaryButtonFg : ColorTextMuted;
-            sendCancelButton.FlatAppearance.BorderColor = canSend ? ColorPrimaryButtonBg : ColorBorder;
-            sendCancelButton.FlatAppearance.MouseOverBackColor = canSend ? Color.White : ColorSurfaceRaised;
-            sendCancelButton.Enabled = hasPrompt;
-        }
+        string[] parts = raw.Split(new char[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        return string.Join(" ", parts);
     }
 }
