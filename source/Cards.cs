@@ -146,7 +146,7 @@ sealed partial class Shelf
 
     int CardCount
     {
-        get { return files == null ? 0 : Math.Min(3, files.Length); }
+        get { return Math.Min(3, MusicSlotCount + FileCount); }
     }
 
     Rectangle FixedExpandedBodyRect()
@@ -212,10 +212,11 @@ sealed partial class Shelf
     {
         if (!expanded || animation.Enabled || files == null || files.Length == 0 || !body.Contains(p))
             return -1;
+        int fileStartSlot = MusicSlotCount;
         int count = CardCount;
-        for (int slot = 0; slot < count; slot++)
+        for (int slot = fileStartSlot; slot < count; slot++)
         {
-            int index = first + slot;
+            int index = first + (slot - fileStartSlot);
             if (index >= files.Length) break;
             if (CardRect(slot).Contains(p)) return index;
         }
@@ -399,10 +400,29 @@ sealed partial class Shelf
         g.IntersectClip(body);
         g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
 
-        for (int slot = 0; slot < count; slot++)
+        int fileStartSlot = 0;
+        if (HasMusic)
         {
-            int index = first + slot;
-            if (index < 0 || index >= files.Length) break;
+            Rectangle musicRect = CardRect(0);
+            if (music != null)
+            {
+                GraphicsState musicState = g.Save();
+                try
+                {
+                    DrawExpandedMusic(g, musicRect);
+                }
+                finally
+                {
+                    g.Restore(musicState);
+                }
+            }
+            fileStartSlot = 1;
+        }
+
+        for (int slot = fileStartSlot; slot < count; slot++)
+        {
+            int index = first + (slot - fileStartSlot);
+            if (files == null || index < 0 || index >= files.Length) break;
             Rectangle rect = CardRect(slot);
             DrawCard(g, rect, files[index], index == hover, index == selected);
         }

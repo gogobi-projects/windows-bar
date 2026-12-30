@@ -16,6 +16,10 @@ Run `.\verify.ps1` from the same directory after building to check storage, drag
 
 To check that icons stay anchored as the panel opens, run `..\perf\reveal.ps1 -Exe .\FileBank.exe` from the source directory. This test uses a temporary bank and checks the rendered pixels on all four edges.
 
+## Apple Music
+
+Play a track in the Apple Music app for Windows. When Apple Music shares a track with Windows, the straight edge bar shows album art and animated bars. Hover to see the title, artist, and playback controls. Click the progress bar to seek when the track supports it. Scroll to browse files while the player stays in place. When the session ends, the shelf returns to files only.
+
 ## Using the shelf
 
 - Drop files or folders on the bar, or hover over it and press **Ctrl+V**. Paste a screenshot or copied picture to save a PNG, or paste text to save a snippet with a preview. Pictures copied as files from Explorer keep their original format. You can also right-click the shelf to paste.

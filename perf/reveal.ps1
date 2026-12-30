@@ -23,6 +23,8 @@ $harnessSource = Join-Path $PSScriptRoot "Reveal.cs"
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("fb_reveal_bin_" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 
+$prevNoRealMusic = $env:FILEBANK_NO_REAL_MUSIC
+$env:FILEBANK_NO_REAL_MUSIC = "1"
 try {
     $harnessExe = Join-Path $tempDir "Reveal.exe"
     $compileOut = & $csc /nologo /optimize+ /r:System.Drawing.dll /r:System.Windows.Forms.dll "/out:$harnessExe" $harnessSource 2>&1
@@ -61,6 +63,11 @@ try {
     Write-Output ($stdout.TrimEnd())
 }
 finally {
+    if ($null -eq $prevNoRealMusic) {
+        Remove-Item Env:FILEBANK_NO_REAL_MUSIC -ErrorAction SilentlyContinue
+    } else {
+        $env:FILEBANK_NO_REAL_MUSIC = $prevNoRealMusic
+    }
     if (Test-Path -LiteralPath $tempDir) {
         Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
     }

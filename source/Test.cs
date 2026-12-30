@@ -237,8 +237,12 @@ class Test {
 
     [STAThread] static void Main() {
         Application.EnableVisualStyles();
+        Environment.SetEnvironmentVariable("FILEBANK_NO_REAL_MUSIC", "1");
+        FieldInfo disableMusicField = t.GetField("disableRealMusic", BindingFlags.Static | BindingFlags.NonPublic);
+        if (disableMusicField != null) disableMusicField.SetValue(null, true);
         string root = Path.GetFullPath(@"work\ui" + Guid.NewGuid().ToString("N"));
         Open(root);
+        Check(Get("music") == null, "Tests isolated from real Apple Music");
         Rectangle a = Screen.PrimaryScreen.WorkingArea;
         Rectangle lb = LiveBounds();
         Console.WriteLine(lb);
@@ -1217,6 +1221,196 @@ class Test {
                         "Form close releases OS Delete hotkey registration");
                 }
             }
+        } finally {
+            if (f != null && !f.IsDisposed) f.Close();
+        }
+
+        RunMusicSimulationTests(a);
+    }
+
+    static void RunMusicSimulationTests(Rectangle a) {
+        string musicRoot = Path.GetFullPath(@"work\music" + Guid.NewGuid().ToString("N"));
+        string srcDir = Directory.CreateDirectory(Path.Combine(musicRoot, "src")).FullName;
+        string imgPath = Path.Combine(srcDir, "cover-sample.png");
+        using (var img = new Bitmap(160, 160, PixelFormat.Format32bppArgb)) {
+            using (var g = Graphics.FromImage(img)) {
+                g.Clear(Color.FromArgb(40, 120, 210));
+            }
+            img.Save(imgPath, ImageFormat.Png);
+        }
+        string f1 = Path.Combine(srcDir, "track-one.txt");
+        string f2 = Path.Combine(srcDir, "track-two.txt");
+        string f3 = Path.Combine(srcDir, "track-three.txt");
+        File.WriteAllText(f1, "One");
+        File.WriteAllText(f2, "Two");
+        File.WriteAllText(f3, "Three");
+
+        Open(musicRoot);
+        try {
+            Check(Get("music") == null, "Music simulation tests isolated from real Apple Music");
+            Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
+            var musicTimer = (System.Windows.Forms.Timer)Get("musicTimer");
+
+            // 1) Empty bank with music.Available == true pins slot 0 (124x134)
+            Set("simulatedMusicAvailable", true);
+            Set("simulatedMusicPlaying", true);
+            Run("SyncMusicState");
+            Rectangle lb = LiveBounds();
+            Check(Prop("CardCount") == 1 && Prop("FileSlots") == 0, "Empty bank with music pins 1 slot");
+            Check(lb.Width == 18 && lb.Height == 160 && !((Rectangle)Get("compactMusicRect")).IsEmpty,
+                "Collapsed straight rail preserves 18x160 compact music bounds");
+            Check(musicTimer.Enabled && musicTimer.Interval >= 66 && musicTimer.Interval <= 85,
+                "Compact playback timer runs at ~12-15Hz (" + musicTimer.Interval + "ms)");
+
+            Set("simulatedMusicPlaying", false);
+            Run("SyncMusicState");
+            Check(!musicTimer.Enabled, "Compact timer stops when music is paused");
+
+            // Corner rail suppresses compact music & compact timer
+            Set("simulatedMusicPlaying", true);
+            Run("MoveTo", new Point(a.Right - 1, a.Bottom - 1));
+            Run("SyncMusicState");
+            Check(((Rectangle)Get("compactMusicRect")).IsEmpty && !musicTimer.Enabled,
+                "Corner-wrapped rail disables compact music and timer");
+
+            // Expand empty bank with music on straight right edge
+            Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
+            Run("Expand", true);
+            PumpUntil(() => !AnimEnabled(), 500);
+            lb = LiveBounds();
+            Rectangle card0 = (Rectangle)Run("CardRect", 0);
+            Rectangle strip = (Rectangle)Get("dragStrip");
+            Check(lb.Width == 158 && lb.Height == 150, "Empty bank with music expands to 1-card panel (" + lb.Size + ")");
+            Check(card0.Width == 124 && card0.Height == 134 && !card0.IntersectsWith(strip),
+                "Music card slot 0 is 124x134 and disjoint from dragStrip");
+            Check(musicTimer.Enabled && musicTimer.Interval >= 900 && musicTimer.Interval <= 1100,
+                "Expanded playback timer runs at ~1Hz (" + musicTimer.Interval + "ms)");
+            Point mCenter = new Point(card0.X + card0.Width / 2, card0.Y + card0.Height / 2);
+            Check((int)Run("Hit", mCenter) == -1, "Music card slot 0 does not hit as a file");
+
+            // Consumed music control click prevents margin drag; unconsumed click preserves margin drag
+            bool hookCalled = false;
+            Set("musicClickHook", (Func<Point, Rectangle, bool>)((pt, rect) => {
+                hookCalled = true;
+                return rect.Contains(pt);
+            }));
+            Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, mCenter.X, mCenter.Y, 0));
+            Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, mCenter.X, mCenter.Y + 14, 0));
+            Check(hookCalled && Get("mode").ToString() == "Idle",
+                "Consumed music control click stays Idle without starting margin drag");
+            Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, mCenter.X, mCenter.Y + 14, 0));
+
+            Set("musicClickHook", (Func<Point, Rectangle, bool>)((pt, rect) => false));
+            Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, mCenter.X, mCenter.Y, 0));
+            Check(Get("mode").ToString() == "Handle", "Unconsumed music card click enters Handle mode for margin drag");
+            Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, mCenter.X, mCenter.Y + 14, 0));
+            Check(Get("mode").ToString() == "Moving", "Unconsumed music card drag preserves Moving shelf drag");
+            Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, mCenter.X, mCenter.Y + 14, 0));
+            PumpUntil(() => !AnimEnabled(), 400);
+            Set("musicClickHook", null);
+
+            // All 4 edges fit cleanly with music pinned
+            Point[] musicEdges = {
+                new Point(a.Left, a.Top + a.Height / 2),
+                new Point(a.Right - 1, a.Top + a.Height / 2),
+                new Point(a.Left + a.Width / 2, a.Top),
+                new Point(a.Left + a.Width / 2, a.Bottom - 1)
+            };
+            for (int e = 0; e < musicEdges.Length; e++) {
+                Run("MoveTo", musicEdges[e]);
+                Run("Expand", true);
+                PumpUntil(() => !AnimEnabled(), 500);
+                lb = LiveBounds();
+                Rectangle mc = (Rectangle)Run("CardRect", 0);
+                Rectangle ds = (Rectangle)Get("dragStrip");
+                Check(a.Contains(lb) && mc.Size == new Size(124, 134) && !mc.IntersectsWith(ds),
+                    "Music card fits without overlap on edge " + e);
+                Run("Expand", false);
+                PumpUntil(() => !AnimEnabled(), 400);
+            }
+
+            // 2) Files + music: cache invalidation when CardCount stays 3, independent file scroll, delete/zoom guards
+            Set("simulatedMusicAvailable", false);
+            Run("SyncMusicState");
+            Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
+            var drop = new DragEventArgs(
+                new DataObject(DataFormats.FileDrop, new[] { f1, f2, imgPath, f3 }),
+                0, 0, 0, DragDropEffects.Copy, DragDropEffects.None);
+            Run("OnDragEnter", drop);
+            Run("OnDragDrop", drop);
+            PumpUntil(() => ((FileSystemInfo[])Get("files")).Length == 4, 3000);
+            Run("Expand", true);
+            PumpUntil(() => !AnimEnabled(), 500);
+            Check(Prop("CardCount") == 3 && Prop("FileSlots") == 3, "4 files without music show 3 file slots");
+
+            // Flip music true while CardCount remains 3: layout cache must invalidate
+            Set("simulatedMusicAvailable", true);
+            Run("SyncMusicState");
+            Check(Prop("CardCount") == 3 && Prop("FileSlots") == 2, "4 files with music keep 3 slots with 2 file slots");
+            Rectangle c0 = (Rectangle)Run("CardRect", 0);
+            Rectangle c1 = (Rectangle)Run("CardRect", 1);
+            Rectangle c2 = (Rectangle)Run("CardRect", 2);
+            Rectangle dsNow = (Rectangle)Get("dragStrip");
+            Check(!c0.IntersectsWith(c1) && !c1.IntersectsWith(c2) && !c0.IntersectsWith(c2) &&
+                  !c0.IntersectsWith(dsNow) && !c1.IntersectsWith(dsNow) && !c2.IntersectsWith(dsNow),
+                "Music and file cards have zero overlap");
+            Point p0 = new Point(c0.X + c0.Width / 2, c0.Y + c0.Height / 2);
+            Point p1 = new Point(c1.X + c1.Width / 2, c1.Y + c1.Height / 2);
+            Point p2 = new Point(c2.X + c2.Width / 2, c2.Y + c2.Height / 2);
+            Check((int)Run("Hit", p0) == -1 && (int)Run("Hit", p1) == 0 && (int)Run("Hit", p2) == 1,
+                "Layout cache invalidated at same slot count: slot 0 music, slots 1-2 files 0-1");
+
+            // Scroll files separately after pinned music slot
+            Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, p0.X, p0.Y, -120));
+            Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, p0.X, p0.Y, -120));
+            Check((int)Get("first") == 2 && (int)Run("Hit", p0) == -1 && (int)Run("Hit", p1) == 2 && (int)Run("Hit", p2) == 3,
+                "Files scroll independently after pinned music slot up to maxFirst=2");
+
+            // Disabling music clamps first=2 -> maxFirst=1 and invalidates cache back to file slot 0
+            Set("simulatedMusicAvailable", false);
+            Run("SyncMusicState");
+            Check((int)Get("first") == 1 && (int)Run("Hit", p0) == 1,
+                "Music unavailable clamps scroll offset and restores slot 0 to file");
+
+            // Re-enable music at first=0 for Delete & PictureZoom checks
+            Set("simulatedMusicAvailable", true);
+            Set("first", 0);
+            Run("SyncMusicState");
+            Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, p0.X, p0.Y, 0));
+            Check((int)Get("hover") == -1 && !HotkeyRegistered("deleteHotkey") && !SendCmdKey(Keys.Delete) &&
+                  ((FileSystemInfo[])Get("files")).Length == 4,
+                "Hovering music card never deletes files");
+
+            // PictureZoom ignores music card and works on file slot 1/2
+            FileSystemInfo[] curFiles = (FileSystemInfo[])Get("files");
+            int picIdx = Array.FindIndex(curFiles, x => x.Name.EndsWith(".png", StringComparison.OrdinalIgnoreCase));
+            Check(picIdx >= 0, "Sample PNG present in music simulation bank");
+            Set("first", 1);
+            Run("PresentFrame");
+            Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, p0.X, p0.Y, 120));
+            Form pz = GetZoomForm();
+            Check((int)Get("first") == 0 && (pz == null || !(bool)ZoomProp(pz, "IsOpen")),
+                "Wheel up on music card scrolls files without triggering PictureZoom");
+
+            Set("first", Math.Min(2, picIdx));
+            Run("PresentFrame");
+            int picSlot = 1 + (picIdx - (int)Get("first"));
+            Rectangle picRect = (Rectangle)Run("CardRect", picSlot);
+            Point picIconPt = new Point(picRect.X + picRect.Width / 2, picRect.Y + 45);
+            Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, picIconPt.X, picIconPt.Y, 120));
+            pz = GetZoomForm();
+            Check(pz != null && (bool)ZoomProp(pz, "IsOpen"), "Wheel up on shifted picture card opens PictureZoom");
+            SendCmdKey(Keys.Escape);
+
+            // Delete hovered file in slot 1 keeps music card pinned
+            Set("first", 0);
+            Run("PresentFrame");
+            Point virtualCursor = new Point(LiveBounds().X + p1.X, LiveBounds().Y + p1.Y);
+            Set("cursorPositionProvider", (Func<Point>)(() => virtualCursor));
+            Run("OnMouseEnter", EventArgs.Empty);
+            Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, p1.X, p1.Y, 0));
+            Check((int)Get("hover") == 0 && SendCmdKey(Keys.Delete) && ((FileSystemInfo[])Get("files")).Length == 3 && Prop("CardCount") == 3,
+                "Deleting hovered file in slot 1 removes file while keeping music pinned");
         } finally {
             if (f != null && !f.IsDisposed) f.Close();
         }

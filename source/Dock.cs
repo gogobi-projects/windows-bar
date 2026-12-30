@@ -28,6 +28,8 @@ sealed partial class Shelf
     int lastCornerIndex = -2;
     int lastStraightEdge = -1;
     double lastStraightU = double.NaN;
+    bool lastArrangeMusic;
+    Rectangle compactMusicRect;
 
     double AreaWidth { get { return Math.Max(1.0, area.Width); } }
     double AreaHeight { get { return Math.Max(1.0, area.Height); } }
@@ -602,9 +604,11 @@ sealed partial class Shelf
         double s = Math.Round(EdgeToPerimeter(edge, fraction));
         int cards = Math.Max(0, Math.Min(3, CardCount));
         float clampedOpen = (float)Math.Max(0.0, Math.Min(1.0, openness));
+        bool hasMusic = HasMusic;
 
         if (railPath != null && lastArrangeArea == area && lastArrangeS == s &&
-            lastArrangeCards == cards && lastArrangeEdge == edge && lastArrangeOpen == clampedOpen) {
+            lastArrangeCards == cards && lastArrangeEdge == edge && lastArrangeOpen == clampedOpen &&
+            lastArrangeMusic == hasMusic) {
             return;
         }
 
@@ -624,7 +628,7 @@ sealed partial class Shelf
 
         if (!morphing) {
             if (railPath != null && cards == 0 && lastArrangeCards == 0 && lastArrangeArea == area &&
-                lastArrangeS == s && clampedOpen > 0f && clampedOpen < 1f &&
+                lastArrangeS == s && lastArrangeMusic == hasMusic && clampedOpen > 0f && clampedOpen < 1f &&
                 Math.Abs(thickness - lastThickness) < 0.25f) {
                 lastArrangeOpen = clampedOpen;
                 return;
@@ -632,6 +636,7 @@ sealed partial class Shelf
             isStraight = TryGetStraightCollapsedEdge(s, thickness, out straightEdge, out straightU);
             if (isStraight && railPath != null && gripPath != null && !lastRailRect.IsEmpty &&
                 lastStraightEdge == straightEdge && lastArrangeArea == area &&
+                lastArrangeMusic == hasMusic &&
                 thickness == lastThickness && (IsHandleCreated || Bounds == lastRailRect)) {
                 int du = (int)Math.Round(straightU - lastStraightU);
                 int dx = 0, dy = 0;
@@ -647,14 +652,17 @@ sealed partial class Shelf
                 lastArrangeCards = cards;
                 lastArrangeEdge = edge;
                 lastArrangeOpen = clampedOpen;
+                lastArrangeMusic = hasMusic;
                 lastRailRect = nextBounds;
                 lastStraightU = straightU;
+                compactMusicRect = new Rectangle(0, 0, nextBounds.Width, nextBounds.Height);
                 if (!IsHandleCreated) {
                     if (dx != 0 || dy != 0)
                         Bounds = nextBounds;
                 } else if (dx != 0 || dy != 0 || visualChanged) {
                     PresentFrame();
                 }
+                SyncMusicTimer();
                 return;
             }
             screenRail = BuildRailScreenPath(s, RailLength, thickness);
@@ -689,7 +697,8 @@ sealed partial class Shelf
 
             bool needGrip = clampedOpen < 0.18f;
             if (railPath != null && lastArrangeArea == area && lastArrangeCards == cards &&
-                lastArrangeEdge == edge && lastArrangeS == s && totalBounds == lastRailRect &&
+                lastArrangeEdge == edge && lastArrangeS == s && lastArrangeMusic == hasMusic &&
+                totalBounds == lastRailRect &&
                 cornerIndex == lastCornerIndex && Math.Abs(armT - lastArmT) < 0.015f &&
                 !needGrip && gripPath == null && clampedOpen > 0.18f && clampedOpen < 1f) {
                 lastArrangeOpen = clampedOpen;
@@ -758,6 +767,7 @@ sealed partial class Shelf
         lastArrangeCards = cards;
         lastArrangeEdge = edge;
         lastArrangeOpen = clampedOpen;
+        lastArrangeMusic = hasMusic;
         lastRailRect = actualBounds;
         lastThickness = thickness;
         lastArmT = armT;
@@ -765,13 +775,31 @@ sealed partial class Shelf
         if (!morphing && isStraight) {
             lastStraightEdge = straightEdge;
             lastStraightU = straightU;
+            compactMusicRect = clientBounds;
         } else {
             lastStraightEdge = -1;
             lastStraightU = double.NaN;
+            int morphStraightEdge;
+            double morphStraightU;
+            if (morphing && clampedOpen < 0.18f &&
+                TryGetStraightCollapsedEdge(s, RailThickness, out morphStraightEdge, out morphStraightU)) {
+                double maxLen = Math.Min(RailLength, Math.Min(AreaWidth, AreaHeight) * 1.5);
+                double tRail = Math.Min(RailThickness, Math.Min(AreaWidth, AreaHeight) * 0.45);
+                Rectangle screenCompact = EnclosingRect(
+                    RailBoundsForEdge(morphStraightEdge, morphStraightU - maxLen * 0.5, morphStraightU + maxLen * 0.5, tRail));
+                compactMusicRect = new Rectangle(
+                    screenCompact.X - actualBounds.X,
+                    screenCompact.Y - actualBounds.Y,
+                    screenCompact.Width,
+                    screenCompact.Height);
+            } else {
+                compactMusicRect = Rectangle.Empty;
+            }
         }
 
         if (IsHandleCreated)
             PresentFrame();
+        SyncMusicTimer();
     }
 
     void MoveTo(Point pt)
@@ -784,12 +812,33 @@ sealed partial class Shelf
 
     void PaintRail(Graphics g)
     {
-        if (railPath == null || gripPath == null) return;
+        if (railPath == null) return;
         int cards = CardCount;
+        double open = Math.Max(0.0, Math.Min(1.0, openness));
+        if (cards > 0 && open >= 0.18) return;
+
+        if (HasMusic && !compactMusicRect.IsEmpty) {
+            if (music != null) {
+                GraphicsState musicState = g.Save();
+                try {
+                    DrawCompactMusic(g, compactMusicRect, Vertical);
+                } finally {
+                    g.Restore(musicState);
+                }
+            }
+            if (open > 0.001) {
+                int fadeAlpha = Math.Max(0, Math.Min(255, (int)Math.Round(255.0 * (open / 0.18))));
+                if (fadeAlpha > 0) {
+                    using (var shade = new SolidBrush(Color.FromArgb(fadeAlpha, Color.Black)))
+                        g.FillRectangle(shade, compactMusicRect);
+                }
+            }
+            return;
+        }
+
+        if (gripPath == null) return;
         int alpha;
         if (cards > 0) {
-            double open = Math.Max(0.0, Math.Min(1.0, openness));
-            if (open >= 0.18) return;
             alpha = (int)Math.Round(145.0 * (1.0 - open / 0.18));
             if (alpha <= 0) return;
         } else {

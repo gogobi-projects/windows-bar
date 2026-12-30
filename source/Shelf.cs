@@ -43,6 +43,8 @@ sealed partial class Shelf : Form
     const int LeaveCollapseDelayMs = 50;
     const int DragLeaveDelayMs = 260;
     const int ProgrammaticExpandLingerMs = 450;
+    const int CompactMusicTimerMs = 75;
+    const int ExpandedMusicTimerMs = 1000;
 
     sealed class AnimationClock : IDisposable
     {
@@ -295,6 +297,7 @@ sealed partial class Shelf : Form
     readonly string settings;
     readonly string desktopDirectory = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
     readonly Timer timer = new Timer { Interval = HoverPollIntervalMs };
+    readonly Timer musicTimer = new Timer { Interval = CompactMusicTimerMs };
     readonly AnimationClock animation;
     readonly Stopwatch motion = new Stopwatch();
     double openness, origin, animDurationMs = ExpandDurationMs;
@@ -334,6 +337,34 @@ sealed partial class Shelf : Form
     PictureZoom pictureZoom;
     int zoomWheelDelta;
     bool textOnlyExport;
+    AppleMusic music;
+    bool lastMusicAvailable;
+    bool hoverMusicCard;
+    internal static bool disableRealMusic =
+        string.Equals(Environment.GetEnvironmentVariable("FILEBANK_NO_REAL_MUSIC"), "1", StringComparison.Ordinal);
+    internal bool? simulatedMusicAvailable = null;
+    internal bool? simulatedMusicPlaying = null;
+    internal Func<Point, Rectangle, bool> musicClickHook = null;
+
+    bool HasMusic {
+        get { return simulatedMusicAvailable.HasValue ? simulatedMusicAvailable.Value : (music != null && music.Available); }
+    }
+
+    bool IsMusicPlaying {
+        get { return simulatedMusicPlaying.HasValue ? simulatedMusicPlaying.Value : (HasMusic && music != null && music.Playing); }
+    }
+
+    int MusicSlotCount {
+        get { return HasMusic ? 1 : 0; }
+    }
+
+    int FileCount {
+        get { return files == null ? 0 : files.Length; }
+    }
+
+    int FileSlots {
+        get { return Math.Max(0, CardCount - MusicSlotCount); }
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     struct TRACKMOUSEEVENT {
@@ -397,6 +428,13 @@ sealed partial class Shelf : Form
             }
         }
         animation = new AnimationClock(this, OnAnimationTick);
+        musicTimer.Tick += delegate {
+            if (DesiredMusicTimerIntervalMs() <= 0) {
+                musicTimer.Stop();
+                return;
+            }
+            PresentFrame();
+        };
         Arrange();
         timer.Tick += delegate {
             if (!expanded && !dropping) {
@@ -444,13 +482,91 @@ sealed partial class Shelf : Form
         UnregisterAllHotkeys();
         if (uiResourcesDisposed) return;
         uiResourcesDisposed = true;
+        if (music != null) {
+            var m = music;
+            music = null;
+            m.Dispose();
+        }
+        ClearMusicArtCache();
         if (pictureZoom != null) {
             pictureZoom.Dispose();
             pictureZoom = null;
         }
         if (animation != null) animation.Dispose();
+        musicTimer.Dispose();
         timer.Dispose();
         menu.Dispose();
+    }
+
+    protected override void OnHandleCreated(EventArgs e) {
+        base.OnHandleCreated(e);
+        EnsureMusicInitialized();
+    }
+
+    void EnsureMusicInitialized() {
+        if (music != null || disableRealMusic || uiResourcesDisposed || IsDisposed || Disposing)
+            return;
+        music = new AppleMusic(this, OnMusicChanged);
+        SyncMusicState();
+    }
+
+    void OnMusicChanged() {
+        RunOnUi(SyncMusicState);
+    }
+
+    void SyncMusicState() {
+        if (uiResourcesDisposed || IsDisposed || Disposing) return;
+        bool hasMusic = HasMusic;
+        bool availabilityChanged = hasMusic != lastMusicAvailable;
+        if (availabilityChanged) {
+            lastMusicAvailable = hasMusic;
+            DismissPictureZoom();
+            int maxFirst = Math.Max(0, FileCount - FileSlots);
+            if (first > maxFirst) first = maxFirst;
+            if (first < 0) first = 0;
+            hover = -1;
+            if (selected >= FileCount) selected = -1;
+            Arrange();
+        } else {
+            Arrange();
+            PresentFrame();
+        }
+        if (expanded && !animation.Enabled && mode == Mode.Idle && !dropping && !modal && !menu.Visible &&
+            MouseButtons == MouseButtons.None && IsPointerOverVisibleShelf()) {
+            int nextHover = Hit(ScreenToClientPoint(CurrentCursorPosition()));
+            if (nextHover != hover) {
+                hover = nextHover;
+                PresentFrame();
+            }
+        }
+        SyncHotkeys();
+        SyncMusicTimer();
+    }
+
+    int DesiredMusicTimerIntervalMs() {
+        if (uiResourcesDisposed || IsDisposed || Disposing || !IsHandleCreated || !Visible)
+            return 0;
+        if (!HasMusic || !IsMusicPlaying)
+            return 0;
+        if (animation.Enabled)
+            return 0;
+        if (!expanded && openness <= 0.001 && lastStraightEdge >= 0)
+            return CompactMusicTimerMs;
+        if (expanded && openness >= 0.999)
+            return ExpandedMusicTimerMs;
+        return 0;
+    }
+
+    void SyncMusicTimer() {
+        int desired = DesiredMusicTimerIntervalMs();
+        if (desired <= 0) {
+            if (musicTimer.Enabled) musicTimer.Stop();
+            return;
+        }
+        if (musicTimer.Interval != desired)
+            musicTimer.Interval = desired;
+        if (!musicTimer.Enabled)
+            musicTimer.Start();
     }
 
     Rectangle LiveBounds() {
@@ -470,6 +586,7 @@ sealed partial class Shelf : Form
         base.OnShown(e);
         PresentFrame();
         animation.EnsureArmedIfNeeded();
+        SyncMusicTimer();
     }
 
     protected override void OnPaintBackground(PaintEventArgs e) {
@@ -513,7 +630,7 @@ sealed partial class Shelf : Form
     bool TryGetHoveredVisibleCard(out int index) {
         index = -1;
         if (!expanded || animation.Enabled || files == null || files.Length == 0) return false;
-        if (hover < first || hover >= first + CardCount || hover >= files.Length) return false;
+        if (hover < first || hover >= first + FileSlots || hover >= files.Length) return false;
         index = hover;
         return true;
     }
@@ -582,6 +699,7 @@ sealed partial class Shelf : Form
     protected override void OnVisibleChanged(EventArgs e) {
         base.OnVisibleChanged(e);
         SyncHotkeys();
+        SyncMusicTimer();
     }
 
     protected override void OnHandleDestroyed(EventArgs e) {
@@ -602,7 +720,7 @@ sealed partial class Shelf : Form
 
     void HandlePointerLeave() {
         DismissPictureZoom();
-        if (hover != -1) { hover = -1; PresentFrame(); }
+        if (hover != -1 || hoverMusicCard) { hover = -1; hoverMusicCard = false; PresentFrame(); }
         suppressHotkeyUntilPointerActivity = false;
         if (pointerInside) {
             pointerInside = false;
@@ -741,6 +859,7 @@ sealed partial class Shelf : Form
         animDurationMs = Math.Max(16.0, fullDurationMs * distance);
         motion.Restart();
         animation.Start();
+        SyncMusicTimer();
     }
 
     void OnAnimationTick() {
@@ -766,6 +885,7 @@ sealed partial class Shelf : Form
                 }
             }
             SyncHotkeys();
+            SyncMusicTimer();
         }
         if (onAnimationFrame != null) onAnimationFrame();
     }
@@ -807,7 +927,7 @@ sealed partial class Shelf : Form
         files = bank.Load();
         Arrange();
         if (keepScroll) {
-            int maxFirst = Math.Max(0, files.Length - CardCount);
+            int maxFirst = Math.Max(0, FileCount - FileSlots);
             if (first > maxFirst) first = maxFirst;
             if (first < 0) first = 0;
         } else {
@@ -1523,6 +1643,11 @@ sealed partial class Shelf : Form
         base.OnMouseLeave(e);
     }
 
+    bool TryHandleMusicClick(Point clientPoint, Rectangle musicRect) {
+        if (musicClickHook != null) return musicClickHook(clientPoint, musicRect);
+        return music != null && HandleMusicClick(clientPoint, musicRect);
+    }
+
     protected override void OnMouseDown(MouseEventArgs e) {
         Activate(); Focus();
         DismissPictureZoom();
@@ -1530,6 +1655,15 @@ sealed partial class Shelf : Form
         if (e.Button == MouseButtons.Right) { MenuAt(e.Location, i); return; }
         if (e.Button != MouseButtons.Left) return;
         start = ClientToScreenPoint(e.Location);
+        if (expanded && !animation.Enabled && !RailHit(e.Location) && HasMusic && body.Contains(e.Location)) {
+            Rectangle musicRect = CardRect(0);
+            if (musicRect.Contains(e.Location) && TryHandleMusicClick(e.Location, musicRect)) {
+                PresentFrame();
+                SyncHotkeys();
+                SyncMusicTimer();
+                return;
+            }
+        }
         if (!expanded || animation.Enabled || RailHit(e.Location) || i < 0) {
             BeginHandleGrab(start);
         } else {
@@ -1631,7 +1765,12 @@ sealed partial class Shelf : Form
             }
         }
         int i = Hit(e.Location);
-        if (i != hover) { hover = i; PresentFrame(); }
+        bool overMusic = expanded && !animation.Enabled && HasMusic && body.Contains(e.Location) && CardRect(0).Contains(e.Location);
+        if (i != hover || overMusic || hoverMusicCard) {
+            hover = i;
+            hoverMusicCard = overMusic;
+            PresentFrame();
+        }
         SyncHotkeys();
         Cursor nextCursor = RailHit(e.Location) ? Cursors.SizeAll : (i >= 0 ? Cursors.Hand : Cursors.Default);
         if (Cursor != nextCursor) Cursor = nextCursor;
@@ -1724,9 +1863,10 @@ sealed partial class Shelf : Form
         if (!expanded || animation.Enabled || files == null || files.Length == 0 || !body.Contains(clientPoint))
             return false;
 
+        int fileStartSlot = MusicSlotCount;
         int count = CardCount;
-        for (int slot = 0; slot < count; slot++) {
-            int index = first + slot;
+        for (int slot = fileStartSlot; slot < count; slot++) {
+            int index = first + (slot - fileStartSlot);
             if (index >= files.Length) break;
             Rectangle rect = CardRect(slot);
             if (!rect.Contains(clientPoint)) continue;
@@ -1796,7 +1936,8 @@ sealed partial class Shelf : Form
 
         zoomWheelDelta = 0;
         wheel += e.Delta;
-        first = Math.Max(0, Math.Min(files.Length - CardCount, first - wheel / 120));
+        int maxFirst = Math.Max(0, FileCount - FileSlots);
+        first = Math.Max(0, Math.Min(maxFirst, first - wheel / 120));
         wheel %= 120; hover = Hit(e.Location); PresentFrame();
         SyncHotkeys();
     }
