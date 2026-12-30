@@ -373,12 +373,6 @@ sealed partial class Shelf : Form
                 fraction = pos / 10000.0;
                 var screen = Screen.AllScreens.FirstOrDefault(s => s.DeviceName == a[2]);
                 if (screen != null) area = screen.WorkingArea;
-                int relX, relY;
-                if (a.Length >= 6 && a[3] == "free" &&
-                    int.TryParse(a[4], out relX) && int.TryParse(a[5], out relY)) {
-                    freeMode = true;
-                    ClampFreeCenter(area.Left + relX, area.Top + relY, Vertical, out freeCenterX, out freeCenterY);
-                }
             }
         }
         animation = new AnimationClock(this, OnAnimationTick);
@@ -993,27 +987,61 @@ sealed partial class Shelf : Form
     void BeginHandleGrab(Point screenStart) {
         mode = Mode.Handle;
         grabEdge = edge;
-        double cx, cy;
-        GetCurrentCollapsedCenter(out cx, out cy);
         grabStartCoord = Vertical ? screenStart.Y : screenStart.X;
-        grabOffset = (Vertical ? cy : cx) - grabStartCoord;
-        grabOffsetX = cx - screenStart.X;
-        grabOffsetY = cy - screenStart.Y;
+        double anchorCoord = Vertical
+            ? area.Top + fraction * AreaHeight
+            : area.Left + fraction * AreaWidth;
+        grabOffset = anchorCoord - grabStartCoord;
         hasGrabOffset = true;
     }
 
     Point ApplyGrabOffset(Point pt) {
-        if (!hasGrabOffset)
+        if (!hasGrabOffset || Screen.FromPoint(pt).WorkingArea != area)
             return pt;
-        return new Point(
-            (int)Math.Round(pt.X + grabOffsetX),
-            (int)Math.Round(pt.Y + grabOffsetY));
+
+        const double cornerZone = 48.0;
+        if (grabEdge == Edge.Left || grabEdge == Edge.Right) {
+            double effective = grabOffset;
+            if (grabOffset > 0.0) {
+                double startDist = Math.Min(cornerZone, Math.Max(1.0, grabStartCoord - area.Top));
+                double dist = Math.Max(0.0, pt.Y - area.Top);
+                if (dist < startDist) effective *= dist / startDist;
+            } else if (grabOffset < 0.0) {
+                double startDist = Math.Min(cornerZone, Math.Max(1.0, area.Bottom - grabStartCoord));
+                double dist = Math.Max(0.0, area.Bottom - pt.Y);
+                if (dist < startDist) effective *= dist / startDist;
+            }
+            int y = (int)Math.Round(Math.Max(area.Top, Math.Min(area.Bottom, pt.Y + effective)));
+            return new Point(pt.X, y);
+        } else {
+            double effective = grabOffset;
+            if (grabOffset > 0.0) {
+                double startDist = Math.Min(cornerZone, Math.Max(1.0, grabStartCoord - area.Left));
+                double dist = Math.Max(0.0, pt.X - area.Left);
+                if (dist < startDist) effective *= dist / startDist;
+            } else if (grabOffset < 0.0) {
+                double startDist = Math.Min(cornerZone, Math.Max(1.0, area.Right - grabStartCoord));
+                double dist = Math.Max(0.0, area.Right - pt.X);
+                if (dist < startDist) effective *= dist / startDist;
+            }
+            int x = (int)Math.Round(Math.Max(area.Left, Math.Min(area.Right, pt.X + effective)));
+            return new Point(x, pt.Y);
+        }
     }
 
     void MoveFollowingPointer(Point pt) {
+        Edge prevEdge = edge;
         Point target = ApplyGrabOffset(pt);
-        MoveFree(pt, target);
-        grabEdge = edge;
+        DragAlongPerimeter(pt, target);
+        if (edge != prevEdge) {
+            bool prevVert = prevEdge == Edge.Left || prevEdge == Edge.Right;
+            bool nextVert = edge == Edge.Left || edge == Edge.Right;
+            if (prevVert != nextVert) {
+                hasGrabOffset = false;
+                grabOffset = 0.0;
+            }
+            grabEdge = edge;
+        }
     }
 
     protected override void OnMouseEnter(EventArgs e) {
@@ -1111,25 +1139,7 @@ sealed partial class Shelf : Form
     protected override void OnMouseUp(MouseEventArgs e) {
         if (mode == Mode.Moving) {
             Rectangle liveBounds = LiveBounds();
-            Edge saveEdge = freeMode ? ChooseOpenEdge(freeCenterX, freeCenterY, Vertical) : edge;
-            if (freeMode && openness <= 0.001) edge = saveEdge;
-            try {
-                var lines = freeMode
-                    ? new[] {
-                        ((int)saveEdge).ToString(),
-                        ((int)Math.Round(fraction * 10000)).ToString(),
-                        Screen.FromRectangle(liveBounds).DeviceName,
-                        "free",
-                        ((int)Math.Round(freeCenterX - area.Left)).ToString(),
-                        ((int)Math.Round(freeCenterY - area.Top)).ToString()
-                    }
-                    : new[] {
-                        ((int)saveEdge).ToString(),
-                        ((int)Math.Round(fraction * 10000)).ToString(),
-                        Screen.FromRectangle(liveBounds).DeviceName
-                    };
-                File.WriteAllLines(settings, lines);
-            }
+            try { File.WriteAllLines(settings, new[] { ((int)edge).ToString(), ((int)Math.Round(fraction * 10000)).ToString(), Screen.FromRectangle(liveBounds).DeviceName }); }
             catch (Exception ex) { ShowError("Could not save position: " + ex.Message); }
         } else if (mode == Mode.Handle) {
             Expand(true);

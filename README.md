@@ -1,6 +1,6 @@
 # File Bank
 
-A small black shelf for your Windows desktop. Drag it anywhere on the screen. It stays where you release it without snapping to the nearest edge. When the shelf is open, drag its black margin to move it. The shelf shrinks as you drag. Hover to browse colored icons on a black panel and scroll to see more.
+A small black shelf for the edge of your Windows desktop. Drag the bar along an edge or leave it wrapped around a corner. Pulling away from the edge keeps it anchored instead of jumping to the nearest edge. When the shelf is open, drag its black margin to move it. The shelf shrinks as you drag. Hover to browse colored icons on a black panel and scroll to see more.
 
 ## Build and run
 

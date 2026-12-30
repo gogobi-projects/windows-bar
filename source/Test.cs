@@ -504,114 +504,47 @@ class Test {
         Check(confirmedOutcome.ToString() == "ArchiveExport" && afterConfirmed.Length == beforeCount - 1 && !itemStillPresent, "Confirmed Copy drag removes only exported item");
         Snap("export-after");
 
-        // Free 2D dragging: no snapping, grab offset retention, no center orientation flip, available-space opening, persistence
+        // Edge-locked dragging: stays on edges/corners, never floats in interior, never snaps to closer edge from afar
         Run("Expand", false);
         PumpUntil(() => !AnimEnabled(), 400);
         Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
         lb = LiveBounds();
-        Point freeGrabClient = new Point(4, 24);
-        Point freeGrabScreen = new Point(lb.X + freeGrabClient.X, lb.Y + freeGrabClient.Y);
-        int origCenterX = lb.X + lb.Width / 2;
-        int origCenterY = lb.Y + lb.Height / 2;
-        int expectedOffX = origCenterX - freeGrabScreen.X;
-        int expectedOffY = origCenterY - freeGrabScreen.Y;
+        Check(lb.Right == a.Right && lb.Width == 18 && lb.Height == 160, "Start docked on right edge (" + lb + ")");
 
-        Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, freeGrabClient.X, freeGrabClient.Y, 0));
-        Point centerTargetScreen = new Point(a.Left + a.Width / 2 - expectedOffX, a.Top + a.Height / 2 - expectedOffY);
-        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, centerTargetScreen.X - lb.X, centerTargetScreen.Y - lb.Y, 0));
-        lb = LiveBounds();
-        Check(lb.Width == 18 && lb.Height == 160, "Free drag to center keeps vertical orientation (" + lb.Size + ")");
-        Check(Math.Abs((lb.X + lb.Width / 2) - (a.Left + a.Width / 2)) <= 1 && Math.Abs((lb.Y + lb.Height / 2) - (a.Top + a.Height / 2)) <= 1,
-            "Free drag in center follows pointer with grab offset (" + lb.Location + ")");
-        Check((bool)Run("ContainsShelfPoint", new Point(9, 80)) && !(bool)Run("ContainsShelfPoint", new Point(1, 1)),
-            "Free center pill has rounded shape");
-        Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, centerTargetScreen.X - LiveBounds().X, centerTargetScreen.Y - LiveBounds().Y, 0));
-        lb = LiveBounds();
-        Check(Math.Abs((lb.X + lb.Width / 2) - (a.Left + a.Width / 2)) <= 1 && Math.Abs((lb.Y + lb.Height / 2) - (a.Top + a.Height / 2)) <= 1,
-            "Released bar stays in middle without snapping");
-
-        // Near-edge release (6px from right edge): no invisible magnet zone
-        Point nearEdgeClient = new Point(lb.Width / 2, lb.Height / 2);
-        Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, nearEdgeClient.X, nearEdgeClient.Y, 0));
-        Point nearRightScreen = new Point(a.Right - 15, a.Top + a.Height / 2);
-        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, nearRightScreen.X - lb.X, nearRightScreen.Y - lb.Y, 0));
-        Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, nearRightScreen.X - LiveBounds().X, nearRightScreen.Y - LiveBounds().Y, 0));
-        lb = LiveBounds();
-        Check(lb.Right == a.Right - 6, "Near-edge release stays 6px away with no snapping (right=" + lb.Right + ")");
-
-        // Left half free bar opens toward right (available space), keeps smooth shrink on 2D drag
+        // Pull pointer straight into center and closer to top/left edges: stays on right edge without snapping or floating
         Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, lb.Width / 2, lb.Height / 2, 0));
-        Point leftHalfScreen = new Point(a.Left + a.Width / 4, a.Top + a.Height / 3);
-        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, leftHalfScreen.X - lb.X, leftHalfScreen.Y - lb.Y, 0));
-        Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, leftHalfScreen.X - LiveBounds().X, leftHalfScreen.Y - LiveBounds().Y, 0));
-        Rectangle collapsedLeftHalf = LiveBounds();
-        Run("Expand", true);
-        PumpUntil(() => !AnimEnabled(), 500);
+        Point midScreen = new Point(a.Left + a.Width / 2, a.Top + a.Height / 2);
+        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, midScreen.X - lb.X, midScreen.Y - lb.Y, 0));
         lb = LiveBounds();
-        Rectangle bodyLeftHalf = (Rectangle)Get("body");
-        Rectangle stripLeftHalf = (Rectangle)Get("dragStrip");
-        Check(lb.Left == collapsedLeftHalf.Left && bodyLeftHalf.Left > stripLeftHalf.Left && bodyLeftHalf == (Rectangle)Run("FixedExpandedBodyRect"),
-            "Free bar in left half opens rightward and matches FixedExpandedBodyRect");
-        Rectangle freeCard0 = (Rectangle)Run("CardRect", 0);
-        Check((int)Run("Hit", new Point(freeCard0.X + freeCard0.Width / 2, freeCard0.Y + freeCard0.Height / 2)) >= 0, "Free expanded card hit works");
+        Check(lb.Right == a.Right && lb.Width == 18 && lb.Height == 160 && Get("edge").ToString() == "Right",
+            "Dragging to center keeps bar on right edge (" + lb + ")");
 
-        // Smooth shrink on 2D drag from expanded free bar
-        Point expGrab = new Point(bodyLeftHalf.X + 4, bodyLeftHalf.Y + 14);
-        Check((int)Run("Hit", expGrab) == -1, "Open free bar background grab misses cards");
-        Point expGrabScreen = new Point(lb.X + expGrab.X, lb.Y + expGrab.Y);
-        Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, expGrab.X, expGrab.Y, 0));
-        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, expGrabScreen.X + 40 - lb.X, expGrabScreen.Y + 25 - lb.Y, 0));
-        Check(AnimEnabled() && (double)Get("openness") > 0.70, "2D drag of open free bar starts smooth shrink");
-        Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, expGrabScreen.X + 40 - LiveBounds().X, expGrabScreen.Y + 25 - LiveBounds().Y, 0));
-        PumpUntil(() => !AnimEnabled(), 400);
+        // Pull pointer 6px from left edge (closer to left than right, not touching left): still stays on right edge
+        Point nearLeftScreen = new Point(a.Left + 6, a.Top + a.Height / 2);
+        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, nearLeftScreen.X - lb.X, nearLeftScreen.Y - lb.Y, 0));
+        lb = LiveBounds();
+        Check(lb.Right == a.Right && lb.Width == 18 && lb.Height == 160 && Get("edge").ToString() == "Right",
+            "Pointer near left edge without contact does not snap off right edge (" + lb + ")");
 
-        // Visibility clamping & deliberate top-boundary orientation + detach without snap
+        // Pull pointer 6px from top edge near middle: slides to y=6 on right edge (no jump to middle of top edge)
+        Point nearTopScreen = new Point(a.Left + a.Width / 2, a.Top + 6);
+        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, nearTopScreen.X - lb.X, nearTopScreen.Y - lb.Y, 0));
         lb = LiveBounds();
-        Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, lb.Width / 2, lb.Height / 2, 0));
-        Point nearLeftClampScreen = new Point(a.Left + 2, a.Top + a.Height / 2);
-        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, nearLeftClampScreen.X - lb.X, nearLeftClampScreen.Y - lb.Y, 0));
-        lb = LiveBounds();
-        Check(lb.Left == a.Left && lb.Width == 18 && lb.Height == 160, "Dragging against left boundary clamps only for visibility");
-        Point nearRightClampScreen = new Point(a.Right - 2, a.Top + a.Height / 2);
-        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, nearRightClampScreen.X - lb.X, nearRightClampScreen.Y - lb.Y, 0));
-        lb = LiveBounds();
-        Check(lb.Right == a.Right && lb.Width == 18 && lb.Height == 160, "Dragging against right boundary clamps only for visibility");
-        Point topBoundaryScreen = new Point(a.Left + a.Width / 2, a.Top);
-        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, topBoundaryScreen.X - lb.X, topBoundaryScreen.Y - lb.Y, 0));
-        lb = LiveBounds();
-        Check(lb.Top == a.Top && lb.Width == 160 && lb.Height == 18, "Deliberate push to top boundary takes horizontal edge shape");
-        Point freeHorizScreen = new Point(a.Left + 345, a.Top + 267);
-        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, freeHorizScreen.X - lb.X, freeHorizScreen.Y - lb.Y, 0));
-        Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, freeHorizScreen.X - LiveBounds().X, freeHorizScreen.Y - LiveBounds().Y, 0));
-        Rectangle savedFreeRect = LiveBounds();
-        Check(savedFreeRect.Width == 160 && savedFreeRect.Height == 18 && Math.Abs((savedFreeRect.X + savedFreeRect.Width / 2) - freeHorizScreen.X) <= 1 && Math.Abs((savedFreeRect.Y + savedFreeRect.Height / 2) - (freeHorizScreen.Y + 9)) <= 1,
-            "Detached horizontal bar stays free at exact release point (" + savedFreeRect + ")");
+        Check(lb.Right == a.Right && lb.Left > a.Left + a.Width / 2 + 200 && Get("edge").ToString() == "Right",
+            "Pointer near top edge without contact stays anchored on right edge (" + lb + ")");
 
-        // Persist free 2D position across restart
-        f.Close();
-        Open(root);
-        lb = LiveBounds();
-        Check(lb == savedFreeRect, "Free 2D position persists across restart (" + lb + " == " + savedFreeRect + ")");
-
-        // Corner wrap only on direct boundary contact within half-rail of corner (never merely nearby)
-        Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, lb.Width / 2, lb.Height / 2, 0));
-        Point nearCornerNoContact = new Point(a.Right - 12, a.Top + 12);
-        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, nearCornerNoContact.X - lb.X, nearCornerNoContact.Y - lb.Y, 0));
-        lb = LiveBounds();
-        Check(lb.Width == 160 && lb.Height == 18, "Near corner without boundary contact stays free (no corner wrap): " + lb);
-
-        // Direct boundary contact via MoveFollowingPointer within half-rail of corner triggers corner wrap & persists
+        // Slide smoothly around top-right corner onto top edge
         Point cornerEdgeScreen = new Point(a.Right - 1, a.Top + 20);
         Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, cornerEdgeScreen.X - lb.X, cornerEdgeScreen.Y - lb.Y, 0));
         lb = LiveBounds();
-        Check(lb.Width >= 40 && lb.Width <= 120 && lb.Height >= 40 && lb.Height <= 140 && !(bool)Run("ContainsShelfPoint", new Point(4, lb.Height - 5)),
-            "MoveFollowingPointer on boundary near corner wraps corner: " + lb);
+        Check(lb.Right == a.Right && lb.Top == a.Top && lb.Width >= 40 && lb.Width <= 120 && lb.Height >= 40 && lb.Height <= 140 && !(bool)Run("ContainsShelfPoint", new Point(4, lb.Height - 5)),
+            "Dragging into top-right corner wraps smoothly (" + lb + ")");
         Point exactCornerScreen = new Point(a.Right - 1, a.Top);
         Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, exactCornerScreen.X - lb.X, exactCornerScreen.Y - lb.Y, 0));
         Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, exactCornerScreen.X - LiveBounds().X, exactCornerScreen.Y - LiveBounds().Y, 0));
         Rectangle cornerWrapRect = LiveBounds();
         Check(cornerWrapRect.Width >= 65 && cornerWrapRect.Width <= 100 && cornerWrapRect.Height >= 65 && cornerWrapRect.Height <= 100,
-            "Direct corner release retains half-wrapped corner (" + cornerWrapRect + ")");
+            "Corner release retains half-wrapped corner (" + cornerWrapRect + ")");
 
         f.Close();
         Open(root);
@@ -619,14 +552,53 @@ class Test {
         Check(Math.Abs(lb.Width - cornerWrapRect.Width) <= 1 && Math.Abs(lb.Height - cornerWrapRect.Height) <= 1 && lb.Right == a.Right && lb.Top == a.Top,
             "Corner wrap persists across restart (" + lb + ")");
 
-        // Detach from corner wrap into free 2D middle
-        Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, lb.Width - 5, 5, 0));
-        Point detachTarget = new Point(a.Left + 500, a.Top + 400);
-        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, detachTarget.X - lb.X, detachTarget.Y - lb.Y, 0));
-        Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, detachTarget.X - LiveBounds().X, detachTarget.Y - LiveBounds().Y, 0));
+        // Top edge dragged straight down 6px from bottom edge (no contact): stays on top edge
+        Run("MoveTo", new Point(a.Left + a.Width / 2, a.Top));
         lb = LiveBounds();
-        Check(lb.Left > a.Left + 100 && lb.Right < a.Right - 100 && lb.Top > a.Top + 100 && lb.Bottom < a.Bottom - 100,
-            "Detaching from corner wrap moves freely to interior (" + lb + ")");
+        Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, lb.Width / 2, lb.Height / 2, 0));
+        Point nearBottomScreen = new Point(a.Left + a.Width / 2, a.Bottom - 6);
+        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, nearBottomScreen.X - lb.X, nearBottomScreen.Y - lb.Y, 0));
+        lb = LiveBounds();
+        Check(lb.Top == a.Top && lb.Width == 160 && lb.Height == 18 && Get("edge").ToString() == "Top",
+            "Top edge dragged near bottom without contact stays on top edge (" + lb + ")");
+
+        // Direct boundary touch moves to bottom edge and stays docked
+        Point bottomTouch = new Point(a.Left + a.Width / 2, a.Bottom - 1);
+        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, bottomTouch.X - lb.X, bottomTouch.Y - lb.Y, 0));
+        Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, bottomTouch.X - LiveBounds().X, bottomTouch.Y - LiveBounds().Y, 0));
+        lb = LiveBounds();
+        Check(lb.Bottom == a.Bottom && lb.Width == 160 && lb.Height == 18 && Get("edge").ToString() == "Bottom",
+            "Direct bottom boundary contact docks to bottom edge (" + lb + ")");
+
+        // Legacy free-format dock.txt falls back cleanly to edge position
+        f.Close();
+        string dockFile = Path.Combine(root, "dock.txt");
+        File.WriteAllLines(dockFile, new[] { "3", "4000", Screen.PrimaryScreen.DeviceName, "free", "600", "500" });
+        Open(root);
+        lb = LiveBounds();
+        Check(lb.Bottom == a.Bottom && lb.Width == 160 && lb.Height == 18 && Get("edge").ToString() == "Bottom",
+            "Legacy free dock.txt loads docked on edge (" + lb + ")");
+
+        // Dragging open shelf toward center keeps it on bottom edge while shrinking smoothly
+        Run("Expand", true);
+        PumpUntil(() => !AnimEnabled(), 500);
+        lb = LiveBounds();
+        Point openGrab = new Point(10, lb.Height - 10);
+        Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, openGrab.X, openGrab.Y, 0));
+        Point pullUp = new Point(a.Left + a.Width / 2, a.Top + a.Height / 2);
+        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, pullUp.X - lb.X, pullUp.Y - lb.Y, 0));
+        lb = LiveBounds();
+        Check(AnimEnabled() && lb.Bottom == a.Bottom && Get("edge").ToString() == "Bottom",
+            "Dragging open bottom shelf into center stays on bottom edge while shrinking (" + lb + ")");
+        Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, pullUp.X - lb.X, pullUp.Y - lb.Y, 0));
+        PumpUntil(() => !AnimEnabled(), 400);
+        lb = LiveBounds();
+        Check(lb.Bottom == a.Bottom && lb.Width == 160 && lb.Height == 18,
+            "Open bottom shelf finishes shrinking onto bottom edge (" + lb + ")");
+
+        // Saved settings stay strictly 3-line edge format (never "free")
+        string[] savedLines = File.ReadAllLines(dockFile);
+        Check(savedLines.Length == 3, "Saved dock.txt uses 3-line edge format (lines=" + savedLines.Length + ")");
 
         f.Close();
     }
