@@ -16,13 +16,23 @@ sealed partial class Shelf : Form
 
     const int WM_SETTINGCHANGE = 0x001A;
     const int WM_DISPLAYCHANGE = 0x007E;
+    const int WM_NCHITTEST = 0x0084;
+    const int WM_MOUSEMOVE = 0x0200;
+    const int WM_MOUSELEAVE = 0x02A3;
     const int SPI_SETWORKAREA = 0x002F;
     const int WS_EX_TOOLWINDOW = 0x00000080;
     const int WS_EX_LAYERED = 0x00080000;
+    const int HTTRANSPARENT = -1;
+    const int HTCLIENT = 1;
+    const uint TME_LEAVE = 0x00000002;
 
     const double ExpandDurationMs = 300.0;
-    const double CloseDurationMs = 230.0;
+    const double CloseDurationMs = 150.0;
     const double DragShrinkDurationMs = 210.0;
+    const int HoverPollIntervalMs = 20;
+    const int LeaveCollapseDelayMs = 50;
+    const int DragLeaveDelayMs = 260;
+    const int ProgrammaticExpandLingerMs = 450;
 
     sealed class AnimationClock : IDisposable
     {
@@ -274,7 +284,7 @@ sealed partial class Shelf : Form
     readonly Bank bank;
     readonly string settings;
     readonly string desktopDirectory = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-    readonly Timer timer = new Timer { Interval = 80 };
+    readonly Timer timer = new Timer { Interval = HoverPollIntervalMs };
     readonly AnimationClock animation;
     readonly Stopwatch motion = new Stopwatch();
     double openness, origin, animDurationMs = ExpandDurationMs;
@@ -285,8 +295,19 @@ sealed partial class Shelf : Form
     readonly ContextMenuStrip menu = new ContextMenuStrip();
     readonly HashSet<string> inFlight = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     long leaveAtTicks;
+    bool pointerInside;
+    bool mouseLeaveTracking;
+    bool handlingMouseLeave;
     Task queue = Task.FromResult(0);
     bool uiResourcesDisposed;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct TRACKMOUSEEVENT {
+        public uint cbSize;
+        public uint dwFlags;
+        public IntPtr hwndTrack;
+        public uint dwHoverTime;
+    }
 
     bool Vertical { get { return edge == Edge.Left || edge == Edge.Right; } }
     protected override bool ShowWithoutActivation { get { return true; } }
@@ -299,6 +320,7 @@ sealed partial class Shelf : Form
     }
 
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll", SetLastError = true)] static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT lpEventTrack);
     [STAThread] static void Main() {
         SetProcessDPIAware();
         Application.EnableVisualStyles();
@@ -345,12 +367,15 @@ sealed partial class Shelf : Form
                 return;
             }
             if (mode != Mode.Idle || menu.Visible || modal || dropping) return;
-            Rectangle liveBounds = LiveBounds();
-            Point cursor = Cursor.Position;
-            Point pt = new Point(cursor.X - liveBounds.X, cursor.Y - liveBounds.Y);
-            if (liveBounds.Contains(cursor) && ContainsShelfPoint(pt)) {
-                leaveAtTicks = DeadlineTicks(400);
+            if (IsCursorOnShelf()) {
+                pointerInside = true;
+                leaveAtTicks = DeadlineTicks(LeaveCollapseDelayMs);
                 return;
+            }
+            if (pointerInside) {
+                pointerInside = false;
+                long leaveDeadline = DeadlineTicks(LeaveCollapseDelayMs);
+                if (leaveAtTicks > leaveDeadline) leaveAtTicks = leaveDeadline;
             }
             if (expanded && Stopwatch.GetTimestamp() >= leaveAtTicks) Expand(false);
         };
@@ -401,7 +426,73 @@ sealed partial class Shelf : Form
     protected override void OnPaintBackground(PaintEventArgs e) {
     }
 
+    bool IsCursorOnShelf() {
+        Rectangle liveBounds = LiveBounds();
+        Point cursor = Cursor.Position;
+        Point pt = new Point(cursor.X - liveBounds.X, cursor.Y - liveBounds.Y);
+        return liveBounds.Contains(cursor) && ContainsShelfPoint(pt);
+    }
+
+    void EnsureMouseLeaveTracking() {
+        if (mouseLeaveTracking || !IsHandleCreated || IsDisposed) return;
+        var tme = new TRACKMOUSEEVENT {
+            cbSize = (uint)Marshal.SizeOf(typeof(TRACKMOUSEEVENT)),
+            dwFlags = TME_LEAVE,
+            hwndTrack = Handle,
+            dwHoverTime = 0
+        };
+        if (TrackMouseEvent(ref tme)) mouseLeaveTracking = true;
+    }
+
+    void HandlePointerLeave() {
+        if (hover != -1) { hover = -1; PresentFrame(); }
+        if (pointerInside) {
+            pointerInside = false;
+            if (expanded) {
+                leaveAtTicks = DeadlineTicks(LeaveCollapseDelayMs);
+                timer.Start();
+            }
+        }
+    }
+
     protected override void WndProc(ref Message m) {
+        if (m.Msg == WM_NCHITTEST) {
+            long lp = m.LParam.ToInt64();
+            int screenX = unchecked((short)(lp & 0xFFFF));
+            int screenY = unchecked((short)((lp >> 16) & 0xFFFF));
+            Rectangle liveBounds = LiveBounds();
+            Point client = new Point(screenX - liveBounds.X, screenY - liveBounds.Y);
+            m.Result = (IntPtr)(ContainsShelfPoint(client) ? HTCLIENT : HTTRANSPARENT);
+            return;
+        }
+        if (m.Msg == WM_MOUSEMOVE) {
+            long lp = m.LParam.ToInt64();
+            Point client = new Point(
+                unchecked((short)(lp & 0xFFFF)),
+                unchecked((short)((lp >> 16) & 0xFFFF)));
+            if (ContainsShelfPoint(client)) {
+                EnsureMouseLeaveTracking();
+                if (mode == Mode.Idle && !dropping && !suppressHoverUntilCollapsed && MouseButtons == MouseButtons.None) {
+                    pointerInside = true;
+                    if (!expanded) Expand(true);
+                    else leaveAtTicks = DeadlineTicks(LeaveCollapseDelayMs);
+                }
+            }
+            base.WndProc(ref m);
+            return;
+        }
+        if (m.Msg == WM_MOUSELEAVE) {
+            mouseLeaveTracking = false;
+            handlingMouseLeave = true;
+            try {
+                base.WndProc(ref m);
+            } finally {
+                bool stillNeedsLeave = handlingMouseLeave;
+                handlingMouseLeave = false;
+                if (stillNeedsLeave) HandlePointerLeave();
+            }
+            return;
+        }
         base.WndProc(ref m);
         if (m.Msg == WM_DISPLAYCHANGE || (m.Msg == WM_SETTINGCHANGE && m.WParam.ToInt32() == SPI_SETWORKAREA)) {
             if (IsHandleCreated && !IsDisposed) RefreshWorkingArea();
@@ -479,9 +570,15 @@ sealed partial class Shelf : Form
     }
 
     void Expand(bool show) {
-        leaveAtTicks = DeadlineTicks(450);
-        if (show) timer.Start();
-        else timer.Stop();
+        if (show) {
+            if (IsCursorOnShelf()) pointerInside = true;
+            leaveAtTicks = DeadlineTicks(pointerInside ? LeaveCollapseDelayMs : ProgrammaticExpandLingerMs);
+            timer.Start();
+        } else {
+            pointerInside = false;
+            leaveAtTicks = 0;
+            timer.Stop();
+        }
         if (expanded == show) return;
         StartTransition(show, show ? ExpandDurationMs : CloseDurationMs);
     }
@@ -591,7 +688,8 @@ sealed partial class Shelf : Form
     protected override void OnDragOver(DragEventArgs e) { e.Effect = dropping ? e.AllowedEffect & DragDropEffects.Copy : DragDropEffects.None; }
     protected override void OnDragLeave(EventArgs e) {
         dropping = false;
-        leaveAtTicks = DeadlineTicks(260);
+        pointerInside = false;
+        leaveAtTicks = DeadlineTicks(DragLeaveDelayMs);
         if (expanded) timer.Start();
         PresentFrame();
     }
@@ -642,14 +740,62 @@ sealed partial class Shelf : Form
         finally { modal = false; }
     }
 
+    const int DragLeaveDeadlineMs = 60;
+
+    enum DragExportOutcome { None, DesktopExport, ArchiveExport }
+
+    string activeDragPath;
+
+    bool IsTransferring(FileSystemInfo item) {
+        if (item == null || string.IsNullOrEmpty(item.FullName)) return false;
+        return inFlight.Contains(item.FullName) ||
+            (!string.IsNullOrEmpty(activeDragPath) &&
+             StringComparer.OrdinalIgnoreCase.Equals(activeDragPath, item.FullName));
+    }
+
+    static DragExportOutcome ClassifyDragExport(bool isDesktopDrop, DragDropEffects result, bool copyConfirmed) {
+        if (isDesktopDrop) return DragExportOutcome.DesktopExport;
+        if ((result & DragDropEffects.Copy) != 0 && copyConfirmed) return DragExportOutcome.ArchiveExport;
+        return DragExportOutcome.None;
+    }
+
+    /// <summary>
+    /// Applies the outcome of an OLE drag-out: desktop drops export and remove asynchronously,
+    /// destination-confirmed Copy drops archive in place and refresh, and canceled or unconfirmed
+    /// drops preserve the item and restore its normal appearance.
+    /// </summary>
+    DragExportOutcome HandleDragExportOutcome(FileSystemInfo item, bool isDesktopDrop, DragDropEffects result, bool copyConfirmed) {
+        var outcome = ClassifyDragExport(isDesktopDrop, result, copyConfirmed);
+        if (item == null || string.IsNullOrEmpty(item.FullName)) {
+            if (!IsDisposed) PresentFrame();
+            return DragExportOutcome.None;
+        }
+        if (outcome == DragExportOutcome.DesktopExport) {
+            ExportToDesktopAsync(item);
+        } else if (outcome == DragExportOutcome.ArchiveExport && !inFlight.Contains(item.FullName)) {
+            try {
+                bank.Archive(item);
+                RefreshFiles(true);
+            } catch (Exception ex) {
+                if (!IsDisposed) PresentFrame();
+                ShowError(ex.Message);
+            }
+        } else {
+            if (!IsDisposed) PresentFrame();
+        }
+        return outcome;
+    }
+
     void MenuAt(Point p, int i) {
+        if (IsDisposed || Disposing) return;
+        if (menu.Visible) menu.Close();
         menu.Items.Clear();
-        if (i >= 0) {
+        if (i >= 0 && files != null && i < files.Length) {
             var f = files[i];
             menu.Items.Add("Copy item", null, (s, e) => Copy(f));
             menu.Items.Add("Show in Explorer", null, (s, e) => Reveal(f));
             var removeItem = menu.Items.Add("Remove from bank", null, (s, e) => Remove(f));
-            if (inFlight.Contains(f.FullName)) removeItem.Enabled = false;
+            if (IsTransferring(f)) removeItem.Enabled = false;
             menu.Items.Add(new ToolStripSeparator());
         }
         menu.Items.Add("Paste items", null, (s, e) => Paste());
@@ -736,12 +882,17 @@ sealed partial class Shelf : Form
     }
 
     protected override void OnMouseEnter(EventArgs e) {
-        if (mode == Mode.Idle && !dropping && !suppressHoverUntilCollapsed && MouseButtons == MouseButtons.None)
+        base.OnMouseEnter(e);
+        if (IsHandleCreated && !IsDisposed) EnsureMouseLeaveTracking();
+        if (mode == Mode.Idle && !dropping && !suppressHoverUntilCollapsed && MouseButtons == MouseButtons.None) {
+            pointerInside = true;
             Expand(true);
+        }
     }
 
     protected override void OnMouseLeave(EventArgs e) {
-        if (hover != -1) { hover = -1; PresentFrame(); }
+        handlingMouseLeave = false;
+        HandlePointerLeave();
         base.OnMouseLeave(e);
     }
 
@@ -789,31 +940,28 @@ sealed partial class Shelf : Form
                 mode = Mode.Export;
                 desktopDrop = false;
                 lastDragEffect = DragDropEffects.None;
+                activeDragPath = draggedItem.FullName;
+                PresentFrame();
+                var dragData = new ConfirmedDropData(draggedItem.FullName);
                 DragDropEffects result = DragDropEffects.None;
+                bool completed = false;
                 try {
-                    result = DoDragDrop(new DataObject(DataFormats.FileDrop, new[] { draggedItem.FullName }), DragDropEffects.Copy);
+                    result = DoDragDrop(dragData, DragDropEffects.Copy);
+                    completed = true;
                 } finally {
                     mode = Mode.Idle;
                     pressed = null;
+                    activeDragPath = null;
                     if (!IsDisposed) {
-                        leaveAtTicks = DeadlineTicks(400);
+                        leaveAtTicks = DeadlineTicks(DragLeaveDeadlineMs);
                         if (expanded) timer.Start();
+                        if (!completed) PresentFrame();
                     }
                 }
 
                 if (IsDisposed) return;
 
-                if (desktopDrop) {
-                    ExportToDesktopAsync(draggedItem);
-                } else if ((result & DragDropEffects.Copy) != 0) {
-                    // Accepted non-Desktop drop: logically archive in place via marker so the path stays stable for async reads.
-                    try {
-                        bank.Archive(draggedItem);
-                        RefreshFiles(true);
-                    } catch (Exception ex) {
-                        ShowError(ex.Message);
-                    }
-                }
+                HandleDragExportOutcome(draggedItem, desktopDrop, result, dragData.CopyConfirmed);
                 return;
             }
         }

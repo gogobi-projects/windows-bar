@@ -19,11 +19,11 @@ To check that icons stay anchored as the panel opens, run `..\perf\reveal.ps1 -E
 ## Using the shelf
 
 - Drop files or folders on the bar, or click it and press **Ctrl+V** after copying items in Explorer.
-- Drag an icon out to transfer the saved copy. A successful drop clears that entry from the bank. The original source stays untouched. Use **Ctrl+C** to keep the entry when copying out.
+- When you drag an icon to empty Desktop space, File Bank clears the entry only after the copy finishes. The original source stays untouched. Use **Ctrl+C** to keep the entry when copying out.
 - Drop onto the Desktop background to keep both copies when names match. For example, a second `Report.pdf` becomes `Report (2).pdf`. This behavior applies only to drags from File Bank.
 - Double-click to locate a saved copy. Right-click for more options or to exit.
 
-Windows may report that another app accepted a drop before it finishes copying. If that app later skips the transfer, right-click the shelf and choose **Restore removed** to recover a recent entry.
+Icons turn gray during a drag or tracked Desktop copy. Failed, canceled, and unconfirmed drops restore the color and keep the item. Other Windows destinations must explicitly report a completed copy before the drag returns. Use Restore removed to recover recently confirmed external transfers. Browsers usually cannot report website upload completion through Windows drag and drop. After you verify success on the site, right-click the item and choose Remove from bank.
 
 File Bank stores independent copies in `FileBankData` beside the executable. Keep that directory when moving or updating the app. Deleting it removes the saved copies and dock position.
 

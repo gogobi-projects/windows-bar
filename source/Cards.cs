@@ -74,6 +74,7 @@ sealed partial class Shelf
     SolidBrush pillBgNormalBrush;
     SolidBrush pillBgHoverBrush;
     SolidBrush pillBgSelectedBrush;
+    ImageAttributes mutedIconAttributes;
 
     int CardCount
     {
@@ -182,6 +183,7 @@ sealed partial class Shelf
         if (pillBgNormalBrush != null) { pillBgNormalBrush.Dispose(); pillBgNormalBrush = null; }
         if (pillBgHoverBrush != null) { pillBgHoverBrush.Dispose(); pillBgHoverBrush = null; }
         if (pillBgSelectedBrush != null) { pillBgSelectedBrush.Dispose(); pillBgSelectedBrush = null; }
+        if (mutedIconAttributes != null) { mutedIconAttributes.Dispose(); mutedIconAttributes = null; }
     }
 
     void EnsurePaintResources()
@@ -208,6 +210,23 @@ sealed partial class Shelf
         if (pillBgNormalBrush == null) pillBgNormalBrush = new SolidBrush(Color.FromArgb(28, 28, 30));
         if (pillBgHoverBrush == null) pillBgHoverBrush = new SolidBrush(Color.FromArgb(36, 36, 39));
         if (pillBgSelectedBrush == null) pillBgSelectedBrush = new SolidBrush(Color.FromArgb(46, 46, 50));
+        if (mutedIconAttributes == null)
+        {
+            const float lumaR = 0.299f;
+            const float lumaG = 0.587f;
+            const float lumaB = 0.114f;
+            const float mutedAlpha = 0.45f;
+            var mutedMatrix = new ColorMatrix(new float[][]
+            {
+                new float[] { lumaR, lumaR, lumaR, 0f, 0f },
+                new float[] { lumaG, lumaG, lumaG, 0f, 0f },
+                new float[] { lumaB, lumaB, lumaB, 0f, 0f },
+                new float[] { 0f,    0f,    0f,    mutedAlpha, 0f },
+                new float[] { 0f,    0f,    0f,    0f, 1f }
+            });
+            mutedIconAttributes = new ImageAttributes();
+            mutedIconAttributes.SetColorMatrix(mutedMatrix, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
+        }
     }
 
     void DrawShelf(Graphics g)
@@ -280,7 +299,24 @@ sealed partial class Shelf
                 }
                 int ix = rect.X + (rect.Width - icon.Width) / 2;
                 int iy = item is DirectoryInfo ? rect.Y + 26 : rect.Y + 23;
-                g.DrawImageUnscaled(icon, ix, iy);
+                if (IsTransferring(item))
+                {
+                    if (mutedIconAttributes == null)
+                        EnsurePaintResources();
+                    g.DrawImage(
+                        icon,
+                        new Rectangle(ix, iy, icon.Width, icon.Height),
+                        0,
+                        0,
+                        icon.Width,
+                        icon.Height,
+                        GraphicsUnit.Pixel,
+                        mutedIconAttributes);
+                }
+                else
+                {
+                    g.DrawImageUnscaled(icon, ix, iy);
+                }
             }
         }
 

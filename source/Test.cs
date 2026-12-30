@@ -13,10 +13,22 @@ class Test {
     const int QS_ALLINPUT = 0x04FF;
     const int GWL_EXSTYLE = -20;
     const int WS_EX_LAYERED = 0x00080000;
+    const int WM_NCHITTEST = 0x0084;
+    const int HTTRANSPARENT = -1;
+    const int HTCLIENT = 1;
+    const uint SWP_NOSIZE = 0x0001;
+    const uint SWP_NOMOVE = 0x0002;
+    const uint SWP_NOACTIVATE = 0x0010;
+    static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
 
     [StructLayout(LayoutKind.Sequential)]
     struct RECT {
         public int Left, Top, Right, Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct POINT {
+        public int X, Y;
     }
 
     [DllImport("user32.dll")]
@@ -27,6 +39,19 @@ class Test {
 
     [DllImport("user32.dll")]
     static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll")]
+    static extern IntPtr WindowFromPoint(POINT pt);
+
+    [DllImport("user32.dll")]
+    static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+    sealed class BackdropForm : Form {
+        protected override bool ShowWithoutActivation { get { return true; } }
+    }
 
     static Form f;
     static Type t = Assembly.LoadFrom("FileBank.exe").GetType("Shelf");
@@ -52,6 +77,32 @@ class Test {
     static void Check(bool success, string msg) {
         if (!success) throw new Exception(msg);
         Console.WriteLine(msg + " OK");
+    }
+
+    static IntPtr MakeLParam(int x, int y) {
+        return (IntPtr)(((y & 0xFFFF) << 16) | (x & 0xFFFF));
+    }
+
+    static int HitTestHwnd(IntPtr hwnd, Point screenPt) {
+        return SendMessage(hwnd, WM_NCHITTEST, IntPtr.Zero, MakeLParam(screenPt.X, screenPt.Y)).ToInt32();
+    }
+
+    static IntPtr WindowAtScreen(Point screenPt) {
+        return WindowFromPoint(new POINT { X = screenPt.X, Y = screenPt.Y });
+    }
+
+    static void CheckBlocksInput(Rectangle lb, Point clientPt, string label) {
+        Point screenPt = new Point(lb.X + clientPt.X, lb.Y + clientPt.Y);
+        IntPtr wfp = WindowAtScreen(screenPt);
+        int ht = HitTestHwnd(f.Handle, screenPt);
+        Check((bool)Run("ContainsShelfPoint", clientPt) && wfp == f.Handle && ht == HTCLIENT, label);
+    }
+
+    static void CheckPassesThrough(Rectangle lb, Point clientPt, IntPtr behindHandle, string label) {
+        Point screenPt = new Point(lb.X + clientPt.X, lb.Y + clientPt.Y);
+        IntPtr wfp = WindowAtScreen(screenPt);
+        int shelfHt = HitTestHwnd(f.Handle, screenPt);
+        Check(!(bool)Run("ContainsShelfPoint", clientPt) && shelfHt == HTTRANSPARENT && wfp == behindHandle && HitTestHwnd(wfp, screenPt) == HTCLIENT, label);
     }
 
     static void Pump(int ms) {
@@ -119,7 +170,7 @@ class Test {
         Run("Expand", false);
         double revStart = (double)Get("openness");
         Check(Math.Abs(revStart - midOpen) < 0.05, "Continuous reverse close start (" + revStart.ToString("F3") + ")");
-        Pump(65);
+        Pump(40);
         double revMid = (double)Get("openness");
         Check(revMid > 0.0 && revMid < revStart, "Continuous reverse close mid (" + revMid.ToString("F3") + ")");
         PumpUntil(() => !AnimEnabled(), 400);
@@ -236,6 +287,87 @@ class Test {
         Run("Expand", false);
         PumpUntil(() => !AnimEnabled(), 400);
 
+        // Input blocking / pass-through & shorter hover-leave dismissal over an ordinary WinForms window behind Shelf
+        bool dockRight = Cursor.Position.X < a.Left + a.Width / 2;
+        Point dockPt = dockRight
+            ? new Point(a.Right - 1, a.Top + a.Height / 2)
+            : new Point(a.Left, a.Top + a.Height / 2);
+        Run("MoveTo", dockPt);
+        using (var behind = new BackdropForm()) {
+            const int behindW = 240;
+            behind.FormBorderStyle = FormBorderStyle.None;
+            behind.ShowInTaskbar = false;
+            behind.StartPosition = FormStartPosition.Manual;
+            behind.Bounds = dockRight
+                ? new Rectangle(a.Right - behindW, a.Top, behindW, a.Height)
+                : new Rectangle(a.Left, a.Top, behindW, a.Height);
+            behind.TopMost = true;
+            behind.Show();
+            SetWindowPos(f.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(behind.Handle, f.Handle, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            Application.DoEvents();
+
+            lb = LiveBounds();
+            Check(!lb.Contains(Cursor.Position), "Cursor outside collapsed shelf without moving mouse");
+            CheckBlocksInput(lb, new Point(lb.Width / 2, lb.Height / 2), "Collapsed rail center blocks input");
+            CheckPassesThrough(lb, new Point(dockRight ? 1 : lb.Width - 2, 1), behind.Handle, "Collapsed rail rounded corner passes through");
+            Point outsideCollapsed = new Point(dockRight ? lb.Left - 24 : lb.Right + 24, lb.Top + lb.Height / 2);
+            Check(WindowAtScreen(outsideCollapsed) == behind.Handle && HitTestHwnd(behind.Handle, outsideCollapsed) == HTCLIENT, "Backdrop receives input beside collapsed rail");
+
+            // Corner-wrapped rail cutout passes input through to backdrop
+            Run("MoveTo", new Point(dockRight ? a.Right - 1 : a.Left, a.Bottom - 1));
+            lb = LiveBounds();
+            CheckPassesThrough(lb, new Point(dockRight ? 4 : lb.Width - 5, 4), behind.Handle, "Collapsed corner cutout passes through");
+            CheckBlocksInput(lb, new Point(dockRight ? lb.Width - 5 : 4, lb.Height - 5), "Collapsed corner rail blocks input");
+
+            // Programmatic Expand stays open when cursor never entered
+            Run("MoveTo", dockPt);
+            Run("Expand", true);
+            PumpUntil(() => !AnimEnabled(), 500);
+            Pump(100);
+            lb = LiveBounds();
+            Check((bool)Get("expanded") && !AnimEnabled() && (double)Get("openness") == 1.0, "Programmatic Expand stays open without mouse enter");
+            Check(!lb.Contains(Cursor.Position), "Cursor outside expanded shelf without moving mouse");
+
+            Rectangle expBody = (Rectangle)Get("body");
+            Rectangle expRail = (Rectangle)Get("dragStrip");
+            CheckBlocksInput(lb, new Point(expBody.X + expBody.Width / 2, expBody.Y + expBody.Height / 2), "Expanded body center blocks input");
+            CheckBlocksInput(lb, new Point(expRail.X + expRail.Width / 2, expRail.Y + expRail.Height / 2), "Expanded rail blocks input");
+
+            int visibleCards = Prop("CardCount");
+            for (int slot = 0; slot < visibleCards; slot++) {
+                Rectangle cr = (Rectangle)Run("CardRect", slot);
+                CheckBlocksInput(lb, new Point(cr.X + cr.Width / 2, cr.Y + 50), "Expanded icon " + slot + " blocks input");
+            }
+
+            int outerBodyX = dockRight ? expBody.Left + 1 : expBody.Right - 2;
+            int innerBodyX = dockRight ? expBody.Left + 12 : expBody.Right - 13;
+            int flushBodyX = dockRight ? lb.Width - 2 : 1;
+            CheckPassesThrough(lb, new Point(outerBodyX, expBody.Top + 1), behind.Handle, "Expanded top outer body corner passes through");
+            CheckPassesThrough(lb, new Point(outerBodyX, expBody.Bottom - 2), behind.Handle, "Expanded bottom outer body corner passes through");
+            CheckBlocksInput(lb, new Point(innerBodyX, expBody.Top + 12), "Expanded top inner body corner blocks input");
+            CheckBlocksInput(lb, new Point(innerBodyX, expBody.Bottom - 13), "Expanded bottom inner body corner blocks input");
+            CheckBlocksInput(lb, new Point(flushBodyX, 1), "Expanded top flush edge corner blocks input");
+            CheckBlocksInput(lb, new Point(flushBodyX, lb.Height - 2), "Expanded bottom flush edge corner blocks input");
+
+            // Shorter hover-leave dismissal via actual OnMouseLeave with cursor outside
+            Point blockedBodyScreen = new Point(lb.X + expBody.X + expBody.Width / 2, lb.Y + expBody.Y + expBody.Height / 2);
+            Run("OnMouseEnter", EventArgs.Empty);
+            Run("OnMouseLeave", EventArgs.Empty);
+            var dismissWatch = Stopwatch.StartNew();
+            Pump(20);
+            Check((bool)Get("expanded") && (double)Get("openness") == 1.0, "Hover leave keeps shelf open during brief delay");
+            PumpUntil(() => !(bool)Get("expanded"), 220);
+            long delayMs = dismissWatch.ElapsedMilliseconds;
+            Check(!(bool)Get("expanded") && delayMs <= 220, "Shorter hover dismissal triggers (" + delayMs + "ms)");
+            PumpUntil(() => !AnimEnabled(), 260);
+            long totalDismissMs = dismissWatch.ElapsedMilliseconds;
+            lb = LiveBounds();
+            Check(!AnimEnabled() && (double)Get("openness") == 0.0 && lb.Width == 18 && lb.Height == 160, "Faster collapse completes (" + totalDismissMs + "ms)");
+            Check(totalDismissMs >= 160 && totalDismissMs <= 420, "Total hover dismissal within shorter target (" + totalDismissMs + "ms)");
+            Check(WindowAtScreen(blockedBodyScreen) == behind.Handle && HitTestHwnd(behind.Handle, blockedBodyScreen) == HTCLIENT, "Dismissed shelf unblocks backdrop");
+        }
+
         // Edges & Corners (no Region, ContainsShelfPoint instead)
         Point[] edges = {
             new Point(a.Left, a.Top + a.Height / 2),
@@ -340,6 +472,38 @@ class Test {
         f.Close();
         Open(root);
         Check(((FileSystemInfo[])Get("files")).Length == 16, "Restart");
+
+        // Drag export confirmation & transferring gray state regression test
+        Run("Expand", true);
+        PumpUntil(() => !AnimEnabled(), 500);
+        FileSystemInfo[] beforeFiles = (FileSystemInfo[])Get("files");
+        int beforeCount = beforeFiles.Length;
+        FileSystemInfo item = beforeFiles[0];
+        Snap("export-before");
+
+        Set("activeDragPath", item.FullName);
+        Run("PresentFrame");
+        Check((bool)Run("IsTransferring", item), "Active drag item marked transferring");
+        Snap("export-while-gray");
+
+        Set("activeDragPath", null);
+        Run("PresentFrame");
+        Check(!(bool)Run("IsTransferring", item), "Reset active drag clears transferring");
+
+        object unconfirmedOutcome = Run("HandleDragExportOutcome", item, false, DragDropEffects.Copy, false);
+        FileSystemInfo[] afterUnconfirmed = (FileSystemInfo[])Get("files");
+        Check(unconfirmedOutcome.ToString() == "None" && afterUnconfirmed.Length == beforeCount, "Unconfirmed Copy drag retains all items");
+
+        object canceledOutcome = Run("HandleDragExportOutcome", item, false, DragDropEffects.None, false);
+        FileSystemInfo[] afterCanceled = (FileSystemInfo[])Get("files");
+        Check(canceledOutcome.ToString() == "None" && afterCanceled.Length == beforeCount, "Canceled None drag retains all items");
+
+        object confirmedOutcome = Run("HandleDragExportOutcome", item, false, DragDropEffects.Copy, true);
+        FileSystemInfo[] afterConfirmed = (FileSystemInfo[])Get("files");
+        bool itemStillPresent = Array.Exists(afterConfirmed, x => StringComparer.OrdinalIgnoreCase.Equals(x.FullName, item.FullName));
+        Check(confirmedOutcome.ToString() == "ArchiveExport" && afterConfirmed.Length == beforeCount - 1 && !itemStillPresent, "Confirmed Copy drag removes only exported item");
+        Snap("export-after");
+
         f.Close();
     }
 }

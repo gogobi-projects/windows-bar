@@ -11,3 +11,7 @@ if ($LASTEXITCODE) { throw "Bank test failed" }
 if ($LASTEXITCODE) { throw "UI test build failed" }
 .\work\UiTest.exe
 if ($LASTEXITCODE) { throw "UI test failed" }
+& $csc /nologo /out:work\DropTest.exe /r:System.Windows.Forms.dll ConfirmedDropData.cs DropTest.cs
+if ($LASTEXITCODE) { throw "Drop test build failed" }
+.\work\DropTest.exe
+if ($LASTEXITCODE) { throw "Drop test failed" }
