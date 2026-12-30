@@ -504,36 +504,29 @@ class Test {
         Check(confirmedOutcome.ToString() == "ArchiveExport" && afterConfirmed.Length == beforeCount - 1 && !itemStillPresent, "Confirmed Copy drag removes only exported item");
         Snap("export-after");
 
-        // Edge-locked dragging: stays on edges/corners, never floats in interior, never snaps to closer edge from afar
+        // Original nearest-edge snapping: snaps to closest edge, wraps corners, persists 3-line edge format
         Run("Expand", false);
         PumpUntil(() => !AnimEnabled(), 400);
         Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
         lb = LiveBounds();
         Check(lb.Right == a.Right && lb.Width == 18 && lb.Height == 160, "Start docked on right edge (" + lb + ")");
 
-        // Pull pointer straight into center and closer to top/left edges: stays on right edge without snapping or floating
+        // Pointer closer to left edge snaps to left edge
         Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, lb.Width / 2, lb.Height / 2, 0));
-        Point midScreen = new Point(a.Left + a.Width / 2, a.Top + a.Height / 2);
-        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, midScreen.X - lb.X, midScreen.Y - lb.Y, 0));
-        lb = LiveBounds();
-        Check(lb.Right == a.Right && lb.Width == 18 && lb.Height == 160 && Get("edge").ToString() == "Right",
-            "Dragging to center keeps bar on right edge (" + lb + ")");
-
-        // Pull pointer 6px from left edge (closer to left than right, not touching left): still stays on right edge
         Point nearLeftScreen = new Point(a.Left + 6, a.Top + a.Height / 2);
         Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, nearLeftScreen.X - lb.X, nearLeftScreen.Y - lb.Y, 0));
         lb = LiveBounds();
-        Check(lb.Right == a.Right && lb.Width == 18 && lb.Height == 160 && Get("edge").ToString() == "Right",
-            "Pointer near left edge without contact does not snap off right edge (" + lb + ")");
+        Check(lb.Left == a.Left && lb.Width == 18 && lb.Height == 160 && Get("edge").ToString() == "Left",
+            "Dragging closer to left edge snaps to left edge (" + lb + ")");
 
-        // Pull pointer 6px from top edge near middle: slides to y=6 on right edge (no jump to middle of top edge)
+        // Pointer closer to top edge snaps to top edge
         Point nearTopScreen = new Point(a.Left + a.Width / 2, a.Top + 6);
         Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, nearTopScreen.X - lb.X, nearTopScreen.Y - lb.Y, 0));
         lb = LiveBounds();
-        Check(lb.Right == a.Right && lb.Left > a.Left + a.Width / 2 + 200 && Get("edge").ToString() == "Right",
-            "Pointer near top edge without contact stays anchored on right edge (" + lb + ")");
+        Check(lb.Top == a.Top && lb.Width == 160 && lb.Height == 18 && Get("edge").ToString() == "Top",
+            "Dragging closer to top edge snaps to top edge (" + lb + ")");
 
-        // Slide smoothly around top-right corner onto top edge
+        // Slide smoothly into top-right corner and release
         Point cornerEdgeScreen = new Point(a.Right - 1, a.Top + 20);
         Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, cornerEdgeScreen.X - lb.X, cornerEdgeScreen.Y - lb.Y, 0));
         lb = LiveBounds();
@@ -552,23 +545,14 @@ class Test {
         Check(Math.Abs(lb.Width - cornerWrapRect.Width) <= 1 && Math.Abs(lb.Height - cornerWrapRect.Height) <= 1 && lb.Right == a.Right && lb.Top == a.Top,
             "Corner wrap persists across restart (" + lb + ")");
 
-        // Top edge dragged straight down 6px from bottom edge (no contact): stays on top edge
-        Run("MoveTo", new Point(a.Left + a.Width / 2, a.Top));
-        lb = LiveBounds();
-        Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, lb.Width / 2, lb.Height / 2, 0));
+        // Pointer closer to bottom edge snaps to bottom edge
+        Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, lb.Width - 5, 5, 0));
         Point nearBottomScreen = new Point(a.Left + a.Width / 2, a.Bottom - 6);
         Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, nearBottomScreen.X - lb.X, nearBottomScreen.Y - lb.Y, 0));
-        lb = LiveBounds();
-        Check(lb.Top == a.Top && lb.Width == 160 && lb.Height == 18 && Get("edge").ToString() == "Top",
-            "Top edge dragged near bottom without contact stays on top edge (" + lb + ")");
-
-        // Direct boundary touch moves to bottom edge and stays docked
-        Point bottomTouch = new Point(a.Left + a.Width / 2, a.Bottom - 1);
-        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, bottomTouch.X - lb.X, bottomTouch.Y - lb.Y, 0));
-        Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, bottomTouch.X - LiveBounds().X, bottomTouch.Y - LiveBounds().Y, 0));
+        Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, nearBottomScreen.X - LiveBounds().X, nearBottomScreen.Y - LiveBounds().Y, 0));
         lb = LiveBounds();
         Check(lb.Bottom == a.Bottom && lb.Width == 160 && lb.Height == 18 && Get("edge").ToString() == "Bottom",
-            "Direct bottom boundary contact docks to bottom edge (" + lb + ")");
+            "Dragging closer to bottom edge snaps to bottom edge (" + lb + ")");
 
         // Legacy free-format dock.txt falls back cleanly to edge position
         f.Close();
@@ -579,18 +563,18 @@ class Test {
         Check(lb.Bottom == a.Bottom && lb.Width == 160 && lb.Height == 18 && Get("edge").ToString() == "Bottom",
             "Legacy free dock.txt loads docked on edge (" + lb + ")");
 
-        // Dragging open shelf toward center keeps it on bottom edge while shrinking smoothly
+        // Dragging open shelf toward bottom stays on bottom edge while shrinking smoothly
         Run("Expand", true);
         PumpUntil(() => !AnimEnabled(), 500);
         lb = LiveBounds();
         Point openGrab = new Point(10, lb.Height - 10);
         Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, openGrab.X, openGrab.Y, 0));
-        Point pullUp = new Point(a.Left + a.Width / 2, a.Top + a.Height / 2);
-        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, pullUp.X - lb.X, pullUp.Y - lb.Y, 0));
+        Point pullSlightlyUp = new Point(a.Left + a.Width / 2, a.Bottom - 100);
+        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, pullSlightlyUp.X - lb.X, pullSlightlyUp.Y - lb.Y, 0));
         lb = LiveBounds();
         Check(AnimEnabled() && lb.Bottom == a.Bottom && Get("edge").ToString() == "Bottom",
-            "Dragging open bottom shelf into center stays on bottom edge while shrinking (" + lb + ")");
-        Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, pullUp.X - lb.X, pullUp.Y - lb.Y, 0));
+            "Dragging open bottom shelf snaps to nearest edge while shrinking (" + lb + ")");
+        Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, pullSlightlyUp.X - lb.X, pullSlightlyUp.Y - lb.Y, 0));
         PumpUntil(() => !AnimEnabled(), 400);
         lb = LiveBounds();
         Check(lb.Bottom == a.Bottom && lb.Width == 160 && lb.Height == 18,

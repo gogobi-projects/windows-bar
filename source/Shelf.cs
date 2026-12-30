@@ -1032,7 +1032,7 @@ sealed partial class Shelf : Form
     void MoveFollowingPointer(Point pt) {
         Edge prevEdge = edge;
         Point target = ApplyGrabOffset(pt);
-        DragAlongPerimeter(pt, target);
+        MoveTo(target);
         if (edge != prevEdge) {
             bool prevVert = prevEdge == Edge.Left || prevEdge == Edge.Right;
             bool nextVert = edge == Edge.Left || edge == Edge.Right;
