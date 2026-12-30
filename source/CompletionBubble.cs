@@ -95,6 +95,7 @@ internal sealed class CompletionBubble : Form
     const uint SWP_NOSIZE = 0x0001;
     const uint SWP_NOMOVE = 0x0002;
     const uint SWP_NOACTIVATE = 0x0010;
+    const uint SWP_NOOWNERZORDER = 0x0200;
     static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
 
     [StructLayout(LayoutKind.Sequential)]
@@ -561,6 +562,8 @@ internal sealed class CompletionBubble : Form
     {
         currentBubbleSize = MeasureBubbleSize(currentPayload);
         currentBounds = ComputeBounds(currentBubbleSize, lastAnchorEdge, lastShelfRect, lastWorkingArea, lastAvoidRect);
+        if (Visible)
+            EnsureTopMostNoActivate();
         PresentCurrentFrame();
     }
 
@@ -580,6 +583,8 @@ internal sealed class CompletionBubble : Form
             currentBounds = next;
             PresentCurrentFrame();
         }
+        if (Visible)
+            EnsureTopMostNoActivate();
     }
 
     internal void DismissImmediate()
@@ -673,6 +678,13 @@ internal sealed class CompletionBubble : Form
         return primary;
     }
 
+    internal void EnsureTopMostNoActivate()
+    {
+        if (resourcesDisposed || IsDisposed || Disposing || !IsHandleCreated)
+            return;
+        SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+
     void EnsureWindowVisible(Rectangle bounds)
     {
         if (resourcesDisposed || IsDisposed || Disposing) return;
@@ -681,12 +693,8 @@ internal sealed class CompletionBubble : Form
             Bounds = bounds;
             PresentCurrentFrame();
             Show();
-            SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
-        else
-        {
-            SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
+        EnsureTopMostNoActivate();
         PresentCurrentFrame();
     }
 

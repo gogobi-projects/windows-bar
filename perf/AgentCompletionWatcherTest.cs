@@ -919,6 +919,24 @@ class AgentCompletionWatcherTest
         TestSplitTransactionCompletionRecovery();
         Console.WriteLine("PASS: TestSplitTransactionCompletionRecovery");
 
+        TestDelayedAssistantMessageBeyond350Ms();
+        Console.WriteLine("PASS: TestDelayedAssistantMessageBeyond350Ms");
+
+        TestStuckStreamingDoesNotStarveNewerRuns();
+        Console.WriteLine("PASS: TestStuckStreamingDoesNotStarveNewerRuns");
+
+        TestIdenticalTimestampBurstExceedingBatchLimit();
+        Console.WriteLine("PASS: TestIdenticalTimestampBurstExceedingBatchLimit");
+
+        TestBaselineTieDoesNotReplayHistory();
+        Console.WriteLine("PASS: TestBaselineTieDoesNotReplayHistory");
+
+        TestProviderNativeSubagentWithoutChildThread();
+        Console.WriteLine("PASS: TestProviderNativeSubagentWithoutChildThread");
+
+        TestTransientExclusiveLockDoesNotPoisonDataVersion();
+        Console.WriteLine("PASS: TestTransientExclusiveLockDoesNotPoisonDataVersion");
+
         Console.WriteLine("ALL AGENT COMPLETION WATCHER TESTS PASSED");
         return 0;
     }
@@ -958,6 +976,281 @@ class AgentCompletionWatcherTest
                 {
                     Assert(events[0].Provider == "Antigravity" && events[0].Preview == "Recovered after split transaction.",
                         "Split transaction payload mismatch");
+                }
+            }
+        }
+        finally
+        {
+            TestSqlite.Close(db);
+            DeleteDir(root);
+        }
+    }
+
+    static void TestDelayedAssistantMessageBeyond350Ms()
+    {
+        string root = CreateTempRoot();
+        string dbPath = Path.Combine(root, "userdata\\statev2.sqlite");
+        string codexHome = Path.Combine(root, "codex");
+        IntPtr db = TestSqlite.OpenCreateWal(dbPath);
+        try
+        {
+            List<SyntheticEvent> events = new List<SyntheticEvent>();
+            object evLock = new object();
+
+            using (AgentCompletionWatcher watcher = new AgentCompletionWatcher(
+                delegate(string provider, string preview)
+                {
+                    lock (evLock)
+                    {
+                        events.Add(new SyntheticEvent { Provider = provider, Preview = preview });
+                    }
+                },
+                dbPath,
+                codexHome,
+                delegate(Action<string, string> cb) { return new SyntheticCodexWatcher(cb); }))
+            {
+                Thread.Sleep(200);
+                string ts = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
+                TestSqlite.InsertThread(db, "th-slow-msg", "codex", null);
+                TestSqlite.UpsertRun(db, "run-slow-msg", "th-slow-msg", 1, "codex", null, "completed", ts);
+                Thread.Sleep(1100);
+                TestSqlite.UpsertMessage(db, "msg-slow-msg", "th-slow-msg", "run-slow-msg", "assistant", 0, ts, "Assistant message committed 1100ms later.");
+
+                Assert(WaitUntil(delegate { lock (evLock) { return events.Count == 1; } }, 3000),
+                    "Expected completion when assistant message commits 1100ms after run completed");
+                lock (evLock)
+                {
+                    Assert(events[0].Provider == "Codex" && events[0].Preview == "Assistant message committed 1100ms later.",
+                        "Delayed assistant payload mismatch");
+                }
+            }
+        }
+        finally
+        {
+            TestSqlite.Close(db);
+            DeleteDir(root);
+        }
+    }
+
+    static void TestStuckStreamingDoesNotStarveNewerRuns()
+    {
+        string root = CreateTempRoot();
+        string dbPath = Path.Combine(root, "userdata\\statev2.sqlite");
+        string codexHome = Path.Combine(root, "codex");
+        IntPtr db = TestSqlite.OpenCreateWal(dbPath);
+        try
+        {
+            List<SyntheticEvent> events = new List<SyntheticEvent>();
+            object evLock = new object();
+
+            using (AgentCompletionWatcher watcher = new AgentCompletionWatcher(
+                delegate(string provider, string preview)
+                {
+                    lock (evLock)
+                    {
+                        events.Add(new SyntheticEvent { Provider = provider, Preview = preview });
+                    }
+                },
+                dbPath,
+                codexHome,
+                delegate(Action<string, string> cb) { return new SyntheticCodexWatcher(cb); }))
+            {
+                Thread.Sleep(200);
+                TestSqlite.InsertThread(db, "th-starve", "antigravity", null);
+                DateTime baseTime = DateTime.UtcNow;
+
+                TestSqlite.Exec(db, "BEGIN IMMEDIATE;");
+                string stuckTs = baseTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
+                TestSqlite.UpsertRun(db, "run-stuck-stream", "th-starve", 1, "antigravity", null, "completed", stuckTs);
+                TestSqlite.UpsertMessage(db, "msg-stuck-stream", "th-starve", "run-stuck-stream", "assistant", 1, stuckTs, "Still streaming forever");
+
+                const int newerCount = 80;
+                for (int i = 0; i < newerCount; i++)
+                {
+                    string ts = baseTime.AddMilliseconds(i + 10).ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
+                    string runId = "run-after-stuck-" + i;
+                    TestSqlite.UpsertRun(db, runId, "th-starve", i + 2, "antigravity", null, "completed", ts);
+                    TestSqlite.UpsertMessage(db, "msg-after-stuck-" + i, "th-starve", runId, "assistant", 0, ts, "Ready completion #" + i);
+                }
+                TestSqlite.Exec(db, "COMMIT;");
+
+                Assert(WaitUntil(delegate { lock (evLock) { return events.Count >= newerCount; } }, 5000),
+                    "Expected all " + newerCount + " newer completions without starvation behind a streaming run, got " + events.Count);
+            }
+        }
+        finally
+        {
+            TestSqlite.Close(db);
+            DeleteDir(root);
+        }
+    }
+
+    static void TestIdenticalTimestampBurstExceedingBatchLimit()
+    {
+        string root = CreateTempRoot();
+        string dbPath = Path.Combine(root, "userdata\\statev2.sqlite");
+        string codexHome = Path.Combine(root, "codex");
+        IntPtr db = TestSqlite.OpenCreateWal(dbPath);
+        try
+        {
+            const int totalRuns = 90;
+            int count = 0;
+            using (AgentCompletionWatcher watcher = new AgentCompletionWatcher(
+                delegate(string provider, string preview)
+                {
+                    Interlocked.Increment(ref count);
+                },
+                dbPath,
+                codexHome,
+                delegate(Action<string, string> cb) { return new SyntheticCodexWatcher(cb); }))
+            {
+                Thread.Sleep(200);
+                string sameTs = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
+                TestSqlite.InsertThread(db, "th-same-ts", "claude", null);
+                TestSqlite.Exec(db, "BEGIN IMMEDIATE;");
+                for (int i = 0; i < totalRuns; i++)
+                {
+                    string runId = "run-same-" + i;
+                    TestSqlite.UpsertRun(db, runId, "th-same-ts", i + 1, "claude", null, "completed", sameTs);
+                    TestSqlite.UpsertMessage(db, "msg-same-" + i, "th-same-ts", runId, "assistant", 0, sameTs, "Same timestamp completion #" + i);
+                }
+                TestSqlite.Exec(db, "COMMIT;");
+
+                Assert(WaitUntil(delegate { return Volatile.Read(ref count) == totalRuns; }, 5000),
+                    "Expected all " + totalRuns + " completions with identical timestamps, got " + Volatile.Read(ref count));
+            }
+        }
+        finally
+        {
+            TestSqlite.Close(db);
+            DeleteDir(root);
+        }
+    }
+
+    static void TestBaselineTieDoesNotReplayHistory()
+    {
+        string root = CreateTempRoot();
+        string dbPath = Path.Combine(root, "userdata\\statev2.sqlite");
+        string codexHome = Path.Combine(root, "codex");
+        IntPtr db = TestSqlite.OpenCreateWal(dbPath);
+        try
+        {
+            string tiedTs = "2026-12-29T12:00:00.000Z";
+            TestSqlite.InsertThread(db, "th-tie-base", "gemini", null);
+            TestSqlite.Exec(db, "BEGIN IMMEDIATE;");
+            for (int i = 0; i < 140; i++)
+            {
+                string runId = "run-tie-hist-" + i;
+                TestSqlite.UpsertRun(db, runId, "th-tie-base", i + 1, "gemini", null, "completed", tiedTs);
+                TestSqlite.UpsertMessage(db, "msg-tie-hist-" + i, "th-tie-base", runId, "assistant", 0, tiedTs, "Historical tied run #" + i);
+            }
+            TestSqlite.Exec(db, "COMMIT;");
+
+            int count = 0;
+            using (AgentCompletionWatcher watcher = new AgentCompletionWatcher(
+                delegate(string provider, string preview)
+                {
+                    Interlocked.Increment(ref count);
+                },
+                dbPath,
+                codexHome,
+                delegate(Action<string, string> cb) { return new SyntheticCodexWatcher(cb); }))
+            {
+                Thread.Sleep(700);
+                Assert(Volatile.Read(ref count) == 0,
+                    "Expected 0 historical replays when >128 baseline runs share one timestamp, got " + Volatile.Read(ref count));
+            }
+        }
+        finally
+        {
+            TestSqlite.Close(db);
+            DeleteDir(root);
+        }
+    }
+
+    static void TestProviderNativeSubagentWithoutChildThread()
+    {
+        string root = CreateTempRoot();
+        string dbPath = Path.Combine(root, "userdata\\statev2.sqlite");
+        string codexHome = Path.Combine(root, "codex");
+        IntPtr db = TestSqlite.OpenCreateWal(dbPath);
+        try
+        {
+            List<SyntheticEvent> events = new List<SyntheticEvent>();
+            object evLock = new object();
+
+            using (AgentCompletionWatcher watcher = new AgentCompletionWatcher(
+                delegate(string provider, string preview)
+                {
+                    lock (evLock)
+                    {
+                        events.Add(new SyntheticEvent { Provider = provider, Preview = preview });
+                    }
+                },
+                dbPath,
+                codexHome,
+                delegate(Action<string, string> cb) { return new SyntheticCodexWatcher(cb); }))
+            {
+                Thread.Sleep(200);
+                string ts = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
+                TestSqlite.InsertThread(db, "th-sub-parent", "codex", null);
+                TestSqlite.UpsertSubagent(db, "sub-no-child-1", "th-sub-parent", null, "codex", "codex", null, "provider_native", "completed", ts, "Native subagent without child thread.");
+
+                Assert(WaitUntil(delegate { lock (evLock) { return events.Count == 1; } }, 3000),
+                    "Expected provider_native subagent without child_thread_id to emit");
+                lock (evLock)
+                {
+                    Assert(events[0].Provider == "Codex" && events[0].Preview == "Native subagent without child thread.",
+                        "Subagent without child_thread_id mismatch");
+                }
+            }
+        }
+        finally
+        {
+            TestSqlite.Close(db);
+            DeleteDir(root);
+        }
+    }
+
+    static void TestTransientExclusiveLockDoesNotPoisonDataVersion()
+    {
+        string root = CreateTempRoot();
+        string dbPath = Path.Combine(root, "userdata\\statev2.sqlite");
+        string codexHome = Path.Combine(root, "codex");
+        IntPtr db = TestSqlite.OpenCreateWal(dbPath);
+        try
+        {
+            TestSqlite.Exec(db, "PRAGMA journal_mode=DELETE;");
+            List<SyntheticEvent> events = new List<SyntheticEvent>();
+            object evLock = new object();
+
+            using (AgentCompletionWatcher watcher = new AgentCompletionWatcher(
+                delegate(string provider, string preview)
+                {
+                    lock (evLock)
+                    {
+                        events.Add(new SyntheticEvent { Provider = provider, Preview = preview });
+                    }
+                },
+                dbPath,
+                codexHome,
+                delegate(Action<string, string> cb) { return new SyntheticCodexWatcher(cb); }))
+            {
+                Thread.Sleep(250);
+                string ts = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
+                TestSqlite.Exec(db, "BEGIN EXCLUSIVE;");
+                TestSqlite.InsertThread(db, "th-busy", "gemini", null);
+                TestSqlite.UpsertRun(db, "run-busy", "th-busy", 1, "gemini", null, "completed", ts);
+                TestSqlite.UpsertMessage(db, "msg-busy", "th-busy", "run-busy", "assistant", 0, ts, "Recovered after exclusive lock.");
+                Thread.Sleep(750);
+                TestSqlite.Exec(db, "COMMIT;");
+
+                Assert(WaitUntil(delegate { lock (evLock) { return events.Count == 1; } }, 4000),
+                    "Expected completion to fire after transient exclusive lock released");
+                lock (evLock)
+                {
+                    Assert(events[0].Provider == "Gemini" && events[0].Preview == "Recovered after exclusive lock.",
+                        "Busy lock recovery mismatch");
                 }
             }
         }

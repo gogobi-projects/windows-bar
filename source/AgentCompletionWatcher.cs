@@ -13,7 +13,7 @@ internal sealed class AgentCompletionWatcher : IDisposable
     const int MaxPreviewLength = 140;
     const int PreviewWordBreakFloor = 100;
     const int MaxRedactionInputLength = 2048;
-    const int SqliteBusyTimeoutMs = 50;
+    const int SqliteBusyTimeoutMs = 250;
     const int QueryBatchLimit = 64;
     const int BaselineRunSeedLimit = 128;
     const int SeenRunCap = 1024;
@@ -24,7 +24,8 @@ internal sealed class AgentCompletionWatcher : IDisposable
     const int DbMissingPollMs = 1000;
     const int HeldCodexPollMs = 50;
     const int StreamingRetryWaitMs = 100;
-    const int MissingAssistantGraceMs = 350;
+    const int MissingAssistantGraceMs = 3000;
+    const int StreamingAssistantGraceMs = 15000;
     const int CodexHoldWindowMs = 650;
     const int T3CodexCreditTtlMs = 10000;
     const int StandaloneEmittedCreditTtlMs = 2500;
@@ -120,6 +121,8 @@ internal sealed class AgentCompletionWatcher : IDisposable
     sealed class NativeSqlite
     {
         internal const int SQLITE_OK = 0;
+        internal const int SQLITE_BUSY = 5;
+        internal const int SQLITE_LOCKED = 6;
         internal const int SQLITE_ROW = 100;
         internal const int SQLITE_DONE = 101;
         internal const int SQLITE_NULL = 5;
@@ -151,6 +154,9 @@ internal sealed class AgentCompletionWatcher : IDisposable
 
         [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int sqlite3_bind_text(IntPtr pStmt, int index, IntPtr value, int nBytes, IntPtr destructor);
+
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int sqlite3_bind_int64(IntPtr pStmt, int index, long value);
 
         [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int sqlite3_column_type(IntPtr pStmt, int iCol);
@@ -646,24 +652,39 @@ internal sealed class AgentCompletionWatcher : IDisposable
             return;
         }
 
-        lastDataVersion = dataVersion;
-
         if (!t3BaselineInitialized)
         {
             if (!TryCaptureInitialBaseline())
             {
                 CloseSqliteSession();
+                dbDirtyFlag = true;
                 return;
             }
             t3BaselineInitialized = true;
+            lastDataVersion = dataVersion;
             return;
         }
 
-        PollCompletedRuns();
+        bool runsFatal;
+        bool runsOk = PollCompletedRuns(out runsFatal);
+        bool subagentsFatal = false;
+        bool subagentsOk = true;
         if (!disposed && sqliteSession != null && sqliteSession.HasSubagentsTable)
         {
-            PollCompletedNativeSubagents();
+            subagentsOk = PollCompletedNativeSubagents(out subagentsFatal);
         }
+
+        if (!runsOk || !subagentsOk)
+        {
+            dbDirtyFlag = true;
+            if (runsFatal || subagentsFatal)
+            {
+                CloseSqliteSession();
+            }
+            return;
+        }
+
+        lastDataVersion = dataVersion;
     }
 
     void CaptureBaselineBeforeWorkerStart()
@@ -751,11 +772,14 @@ internal sealed class AgentCompletionWatcher : IDisposable
                 "EXISTS(SELECT 1 FROM orchestration_v2_projection_messages m2 " +
                 "       WHERE m2.run_id = r.run_id AND m2.role = 'assistant' AND m2.streaming = 0), " +
                 "EXISTS(SELECT 1 FROM orchestration_v2_projection_messages m3 " +
-                "       WHERE m3.run_id = r.run_id AND m3.role = 'assistant' AND m3.streaming = 1) " +
+                "       WHERE m3.run_id = r.run_id AND m3.role = 'assistant' AND m3.streaming = 1), " +
+                "r.rowid " +
                 "FROM orchestration_v2_projection_runs r " +
                 providerThreadJoin +
                 threadsJoin +
-                "WHERE r.status = 'completed' AND (replace(r.completed_at, ' ', 'T') >= ?1 OR r.completed_at IS NULL) " +
+                "WHERE r.status = 'completed' " +
+                "  AND (replace(COALESCE(r.completed_at, ''), ' ', 'T') > ?1 " +
+                "       OR (replace(COALESCE(r.completed_at, ''), ' ', 'T') = ?1 AND r.rowid > ?2)) " +
                 "ORDER BY replace(COALESCE(r.completed_at, ''), ' ', 'T') ASC, r.rowid ASC LIMIT " + QueryBatchLimit + ";";
 
             if (!PrepareStatement(db, runsSql, out session.StmtCompletedRuns))
@@ -773,14 +797,16 @@ internal sealed class AgentCompletionWatcher : IDisposable
                     " WHERE m.thread_id = s.child_thread_id AND m.role = 'assistant' AND m.streaming = 0 " +
                     "   AND length(trim(COALESCE(json_extract(m.payload_json, '$.text'), ''))) > 0 " +
                     " ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1), " +
-                    "json_extract(s.payload_json, '$.result') " +
+                    "json_extract(s.payload_json, '$.result'), " +
+                    "s.rowid " +
                     "FROM orchestration_v2_projection_subagents s " +
                     "WHERE s.origin = 'provider_native' " +
                     "  AND s.status IN ('completed', 'idle') " +
                     "  AND s.completed_at IS NOT NULL " +
-                    "  AND replace(s.completed_at, ' ', 'T') >= ?1 " +
-                    "  AND s.child_thread_id IS NOT NULL " +
-                    "  AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = s.child_thread_id) " +
+                    "  AND (replace(s.completed_at, ' ', 'T') > ?1 " +
+                    "       OR (replace(s.completed_at, ' ', 'T') = ?1 AND s.rowid > ?2)) " +
+                    "  AND (s.child_thread_id IS NULL " +
+                    "       OR NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = s.child_thread_id)) " +
                     "ORDER BY replace(s.completed_at, ' ', 'T') ASC, s.rowid ASC LIMIT " + QueryBatchLimit + ";";
 
                 if (!PrepareStatement(db, subagentsSql, out session.StmtCompletedSubagents))
@@ -922,6 +948,7 @@ internal sealed class AgentCompletionWatcher : IDisposable
         }
 
         string oldestRunTs = null;
+        int seededRunCount = 0;
         try
         {
             while (true)
@@ -935,6 +962,7 @@ internal sealed class AgentCompletionWatcher : IDisposable
                 {
                     return false;
                 }
+                seededRunCount++;
                 string runId = ReadColumnText(runStmt, 0);
                 string completedAt = ReadColumnText(runStmt, 1);
                 if (!string.IsNullOrEmpty(runId))
@@ -952,6 +980,20 @@ internal sealed class AgentCompletionWatcher : IDisposable
             NativeSqlite.sqlite3_finalize(runStmt);
         }
 
+        if (seededRunCount >= BaselineRunSeedLimit && !string.IsNullOrEmpty(oldestRunTs))
+        {
+            if (!SeedTiedBaselineRows(
+                db,
+                "SELECT run_id, COALESCE(completed_at, '') FROM orchestration_v2_projection_runs " +
+                "WHERE status = 'completed' AND replace(COALESCE(completed_at, ''), ' ', 'T') = ?1 " +
+                "LIMIT " + (SeenRunCap - BaselineRunSeedLimit) + ";",
+                oldestRunTs,
+                true))
+            {
+                return false;
+            }
+        }
+
         runWatermarkIso = string.IsNullOrEmpty(oldestRunTs) ? watcherStartUtcIso : oldestRunTs;
 
         if (sqliteSession.HasSubagentsTable)
@@ -966,6 +1008,7 @@ internal sealed class AgentCompletionWatcher : IDisposable
             if (PrepareStatement(db, subSeedSql, out subStmt))
             {
                 string oldestSubTs = null;
+                int seededSubCount = 0;
                 try
                 {
                     while (true)
@@ -979,6 +1022,7 @@ internal sealed class AgentCompletionWatcher : IDisposable
                         {
                             break;
                         }
+                        seededSubCount++;
                         string subId = ReadColumnText(subStmt, 0);
                         string completedAt = ReadColumnText(subStmt, 1);
                         if (!string.IsNullOrEmpty(subId) && !string.IsNullOrEmpty(completedAt))
@@ -993,6 +1037,18 @@ internal sealed class AgentCompletionWatcher : IDisposable
                     NativeSqlite.sqlite3_finalize(subStmt);
                 }
 
+                if (seededSubCount >= BaselineRunSeedLimit && !string.IsNullOrEmpty(oldestSubTs))
+                {
+                    SeedTiedBaselineRows(
+                        db,
+                        "SELECT subagent_id, COALESCE(completed_at, '') FROM orchestration_v2_projection_subagents " +
+                        "WHERE origin = 'provider_native' AND status IN ('completed', 'idle') " +
+                        "  AND replace(COALESCE(completed_at, ''), ' ', 'T') = ?1 " +
+                        "LIMIT " + (SeenSubagentCap - BaselineRunSeedLimit) + ";",
+                        oldestSubTs,
+                        false);
+                }
+
                 subagentWatermarkIso = string.IsNullOrEmpty(oldestSubTs) ? watcherStartUtcIso : oldestSubTs;
             }
         }
@@ -1000,35 +1056,123 @@ internal sealed class AgentCompletionWatcher : IDisposable
         return true;
     }
 
-    void PollCompletedRuns()
+    bool SeedTiedBaselineRows(IntPtr db, string sql, string tiedTs, bool isRuns)
     {
+        IntPtr stmt;
+        if (!PrepareStatement(db, sql, out stmt))
+        {
+            return false;
+        }
+        try
+        {
+            BindTextUtf8(stmt, 1, tiedTs);
+            while (true)
+            {
+                int rc = NativeSqlite.sqlite3_step(stmt);
+                if (rc == NativeSqlite.SQLITE_DONE)
+                {
+                    return true;
+                }
+                if (rc != NativeSqlite.SQLITE_ROW)
+                {
+                    return false;
+                }
+                string id = ReadColumnText(stmt, 0);
+                string completedAt = ReadColumnText(stmt, 1);
+                if (isRuns)
+                {
+                    if (!string.IsNullOrEmpty(id))
+                    {
+                        RecordSeenRun(id, completedAt);
+                    }
+                }
+                else if (!string.IsNullOrEmpty(id) && !string.IsNullOrEmpty(completedAt))
+                {
+                    RecordSeenSubagent(id + "|" + completedAt, completedAt);
+                }
+            }
+        }
+        finally
+        {
+            NativeSqlite.sqlite3_finalize(stmt);
+        }
+    }
+
+    bool PollCompletedRuns(out bool fatalError)
+    {
+        fatalError = false;
+        string cursorTs = runWatermarkIso ?? string.Empty;
+        long cursorRowId = 0;
+        string deferredEarliestTs = null;
+        int totalRows = 0;
+
         for (int pass = 0; pass < MaxBatchesPerTick; pass++)
         {
-            if (disposed || !PollCompletedRunsBatch())
+            if (disposed)
+            {
+                return true;
+            }
+
+            bool hasMore;
+            int batchRows;
+            if (!PollCompletedRunsBatch(ref cursorTs, ref cursorRowId, ref deferredEarliestTs, out hasMore, out batchRows, out fatalError))
+            {
+                return false;
+            }
+
+            totalRows += batchRows;
+            if (!hasMore)
             {
                 break;
             }
         }
+
+        if (totalRows >= QueryBatchLimit)
+        {
+            string candidate = cursorTs;
+            if (deferredEarliestTs != null &&
+                (string.IsNullOrEmpty(candidate) || string.CompareOrdinal(deferredEarliestTs, candidate) < 0))
+            {
+                candidate = deferredEarliestTs;
+            }
+            if (!string.IsNullOrEmpty(candidate) && string.CompareOrdinal(candidate, runWatermarkIso) > 0)
+            {
+                runWatermarkIso = candidate;
+            }
+        }
+
+        return true;
     }
 
-    bool PollCompletedRunsBatch()
+    bool PollCompletedRunsBatch(
+        ref string cursorTs,
+        ref long cursorRowId,
+        ref string deferredEarliestTs,
+        out bool hasMore,
+        out int rowCount,
+        out bool fatalError)
     {
+        hasMore = false;
+        rowCount = 0;
+        fatalError = false;
+
         if (sqliteSession == null || sqliteSession.StmtCompletedRuns == IntPtr.Zero)
         {
+            fatalError = true;
             return false;
         }
 
-        string effectiveWatermark = runWatermarkIso ?? string.Empty;
         List<CompletionCandidate> batch = new List<CompletionCandidate>();
         long nowTicks = DateTime.UtcNow.Ticks;
 
         IntPtr stmt = sqliteSession.StmtCompletedRuns;
         NativeSqlite.sqlite3_reset(stmt);
         NativeSqlite.sqlite3_clear_bindings(stmt);
-        BindTextUtf8(stmt, 1, effectiveWatermark);
+        BindTextUtf8(stmt, 1, cursorTs ?? string.Empty);
+        NativeSqlite.sqlite3_bind_int64(stmt, 2, cursorRowId);
 
-        string lastRowCompletedAt = null;
-        int rowCount = 0;
+        string lastRowCompletedAt = cursorTs ?? string.Empty;
+        long lastRowId = cursorRowId;
 
         while (true)
         {
@@ -1039,6 +1183,7 @@ internal sealed class AgentCompletionWatcher : IDisposable
             }
             if (rc != NativeSqlite.SQLITE_ROW)
             {
+                fatalError = rc != NativeSqlite.SQLITE_BUSY && rc != NativeSqlite.SQLITE_LOCKED;
                 NativeSqlite.sqlite3_reset(stmt);
                 return false;
             }
@@ -1052,11 +1197,8 @@ internal sealed class AgentCompletionWatcher : IDisposable
             string rawText = ReadColumnText(stmt, 5);
             bool hasAssistantMsg = NativeSqlite.sqlite3_column_int64(stmt, 6) != 0;
             bool hasStreaming = NativeSqlite.sqlite3_column_int64(stmt, 7) != 0;
-
-            if (!string.IsNullOrEmpty(completedAt))
-            {
-                lastRowCompletedAt = NormalizeTimestamp(completedAt);
-            }
+            lastRowId = NativeSqlite.sqlite3_column_int64(stmt, 8);
+            lastRowCompletedAt = NormalizeTimestamp(completedAt);
 
             if (string.IsNullOrEmpty(runId) || seenRunIds.Contains(runId))
             {
@@ -1088,16 +1230,28 @@ internal sealed class AgentCompletionWatcher : IDisposable
 
         NativeSqlite.sqlite3_reset(stmt);
 
-        bool hasDeferred = false;
         for (int i = 0; i < batch.Count; i++)
         {
             CompletionCandidate item = batch[i];
             if (item.HasStreamingAssistant)
             {
-                hasDeferred = true;
-                if (!missingAssistantFirstSeenTicks.ContainsKey(item.Key))
+                long firstSeen;
+                if (!missingAssistantFirstSeenTicks.TryGetValue(item.Key, out firstSeen))
                 {
                     missingAssistantFirstSeenTicks[item.Key] = nowTicks;
+                    RecordDeferredTimestamp(item.CompletedAt, ref deferredEarliestTs);
+                    continue;
+                }
+                if (nowTicks - firstSeen < TimeSpan.FromMilliseconds(StreamingAssistantGraceMs).Ticks)
+                {
+                    RecordDeferredTimestamp(item.CompletedAt, ref deferredEarliestTs);
+                    continue;
+                }
+                missingAssistantFirstSeenTicks.Remove(item.Key);
+                RecordSeenRun(item.Key, item.CompletedAt);
+                if (item.HasAssistantMessage)
+                {
+                    EmitT3Completion(item);
                 }
                 continue;
             }
@@ -1108,12 +1262,12 @@ internal sealed class AgentCompletionWatcher : IDisposable
                 if (!missingAssistantFirstSeenTicks.TryGetValue(item.Key, out firstSeen))
                 {
                     missingAssistantFirstSeenTicks[item.Key] = nowTicks;
-                    hasDeferred = true;
+                    RecordDeferredTimestamp(item.CompletedAt, ref deferredEarliestTs);
                     continue;
                 }
                 if (nowTicks - firstSeen < TimeSpan.FromMilliseconds(MissingAssistantGraceMs).Ticks)
                 {
-                    hasDeferred = true;
+                    RecordDeferredTimestamp(item.CompletedAt, ref deferredEarliestTs);
                     continue;
                 }
                 missingAssistantFirstSeenTicks.Remove(item.Key);
@@ -1126,45 +1280,88 @@ internal sealed class AgentCompletionWatcher : IDisposable
             EmitT3Completion(item);
         }
 
-        if (!hasDeferred && rowCount >= QueryBatchLimit && !string.IsNullOrEmpty(lastRowCompletedAt))
+        if (rowCount >= QueryBatchLimit)
         {
-            if (string.CompareOrdinal(lastRowCompletedAt, runWatermarkIso) > 0)
-            {
-                runWatermarkIso = lastRowCompletedAt;
-            }
-            return true;
+            cursorTs = lastRowCompletedAt;
+            cursorRowId = lastRowId;
+            hasMore = true;
         }
-        return false;
+        return true;
     }
 
-    void PollCompletedNativeSubagents()
+    static void RecordDeferredTimestamp(string completedAt, ref string deferredEarliestTs)
     {
+        string norm = NormalizeTimestamp(completedAt);
+        if (deferredEarliestTs == null || string.CompareOrdinal(norm, deferredEarliestTs) < 0)
+        {
+            deferredEarliestTs = norm;
+        }
+    }
+
+    bool PollCompletedNativeSubagents(out bool fatalError)
+    {
+        fatalError = false;
+        string cursorTs = subagentWatermarkIso ?? string.Empty;
+        long cursorRowId = 0;
+        int totalRows = 0;
+
         for (int pass = 0; pass < MaxBatchesPerTick; pass++)
         {
-            if (disposed || !PollCompletedNativeSubagentsBatch())
+            if (disposed)
+            {
+                return true;
+            }
+
+            bool hasMore;
+            int batchRows;
+            if (!PollCompletedNativeSubagentsBatch(ref cursorTs, ref cursorRowId, out hasMore, out batchRows, out fatalError))
+            {
+                return false;
+            }
+
+            totalRows += batchRows;
+            if (!hasMore)
             {
                 break;
             }
         }
+
+        if (totalRows >= QueryBatchLimit && !string.IsNullOrEmpty(cursorTs) &&
+            string.CompareOrdinal(cursorTs, subagentWatermarkIso) > 0)
+        {
+            subagentWatermarkIso = cursorTs;
+        }
+
+        return true;
     }
 
-    bool PollCompletedNativeSubagentsBatch()
+    bool PollCompletedNativeSubagentsBatch(
+        ref string cursorTs,
+        ref long cursorRowId,
+        out bool hasMore,
+        out int rowCount,
+        out bool fatalError)
     {
+        hasMore = false;
+        rowCount = 0;
+        fatalError = false;
+
         if (sqliteSession == null || sqliteSession.StmtCompletedSubagents == IntPtr.Zero)
         {
+            fatalError = true;
             return false;
         }
 
-        string effectiveWatermark = subagentWatermarkIso ?? string.Empty;
         List<CompletionCandidate> batch = new List<CompletionCandidate>();
 
         IntPtr stmt = sqliteSession.StmtCompletedSubagents;
         NativeSqlite.sqlite3_reset(stmt);
         NativeSqlite.sqlite3_clear_bindings(stmt);
-        BindTextUtf8(stmt, 1, effectiveWatermark);
+        BindTextUtf8(stmt, 1, cursorTs ?? string.Empty);
+        NativeSqlite.sqlite3_bind_int64(stmt, 2, cursorRowId);
 
-        string lastRowCompletedAt = null;
-        int rowCount = 0;
+        string lastRowCompletedAt = cursorTs ?? string.Empty;
+        long lastRowId = cursorRowId;
 
         while (true)
         {
@@ -1175,6 +1372,7 @@ internal sealed class AgentCompletionWatcher : IDisposable
             }
             if (rc != NativeSqlite.SQLITE_ROW)
             {
+                fatalError = rc != NativeSqlite.SQLITE_BUSY && rc != NativeSqlite.SQLITE_LOCKED;
                 NativeSqlite.sqlite3_reset(stmt);
                 return false;
             }
@@ -1186,11 +1384,8 @@ internal sealed class AgentCompletionWatcher : IDisposable
             string completedAt = ReadColumnText(stmt, 3);
             string msgText = ReadColumnText(stmt, 4);
             string resultText = ReadColumnText(stmt, 5);
-
-            if (!string.IsNullOrEmpty(completedAt))
-            {
-                lastRowCompletedAt = NormalizeTimestamp(completedAt);
-            }
+            lastRowId = NativeSqlite.sqlite3_column_int64(stmt, 6);
+            lastRowCompletedAt = NormalizeTimestamp(completedAt);
 
             if (string.IsNullOrEmpty(subId) || string.IsNullOrEmpty(completedAt))
             {
@@ -1228,15 +1423,13 @@ internal sealed class AgentCompletionWatcher : IDisposable
             EmitT3Completion(item);
         }
 
-        if (rowCount >= QueryBatchLimit && !string.IsNullOrEmpty(lastRowCompletedAt))
+        if (rowCount >= QueryBatchLimit)
         {
-            if (string.CompareOrdinal(lastRowCompletedAt, subagentWatermarkIso) > 0)
-            {
-                subagentWatermarkIso = lastRowCompletedAt;
-            }
-            return true;
+            cursorTs = lastRowCompletedAt;
+            cursorRowId = lastRowId;
+            hasMore = true;
         }
-        return false;
+        return true;
     }
 
     void EmitT3Completion(CompletionCandidate item)

@@ -7,6 +7,7 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows.Forms;
 
 class Test {
@@ -23,6 +24,8 @@ class Test {
     const uint SWP_NOSIZE = 0x0001;
     const uint SWP_NOMOVE = 0x0002;
     const uint SWP_NOACTIVATE = 0x0010;
+    const uint SWP_NOOWNERZORDER = 0x0200;
+    const uint GW_HWNDNEXT = 2;
     static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
 
     [StructLayout(LayoutKind.Sequential)]
@@ -54,10 +57,40 @@ class Test {
     static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
     [DllImport("user32.dll")]
+    static extern bool SetProcessDPIAware();
+
+    [DllImport("user32.dll")]
+    static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    static extern IntPtr GetTopWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+    [DllImport("user32.dll")]
     static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll")]
     static extern IntPtr GetFocus();
+
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern int sqlite3_open_v2(IntPtr filename, out IntPtr ppDb, int flags, IntPtr zVfs);
+
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern int sqlite3_close_v2(IntPtr db);
+
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern int sqlite3_busy_timeout(IntPtr db, int ms);
+
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern int sqlite3_prepare_v2(IntPtr db, IntPtr zSql, int nByte, out IntPtr ppStmt, IntPtr pzTail);
+
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern int sqlite3_step(IntPtr pStmt);
+
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern int sqlite3_finalize(IntPtr pStmt);
 
     [DllImport("user32.dll", SetLastError = true)]
     static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
@@ -1585,6 +1618,7 @@ class Test {
         RunUsageMonitorTests(a);
         RunUsageMonitorPositionTests(a);
         RunCompletionNotificationTests(a);
+        RunCompletionBubbleIntegrationAndVisibilityTests(a);
     }
 
     static void RunMusicSimulationTests(Rectangle a) {
@@ -3202,6 +3236,411 @@ class Test {
         } finally {
             agentFactoryField.SetValue(null, null);
             legacyFactoryField.SetValue(null, null);
+            if (f != null && !f.IsDisposed) f.Close();
+        }
+    }
+
+    static int ZOrderIndex(IntPtr target) {
+        int idx = 0;
+        for (IntPtr h = GetTopWindow(IntPtr.Zero); h != IntPtr.Zero; h = GetWindow(h, GW_HWNDNEXT)) {
+            if (h == target) return idx;
+            idx++;
+        }
+        return -1;
+    }
+
+    static IntPtr OpenIsolatedTestDb(string path) {
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
+        byte[] bytes = Encoding.UTF8.GetBytes(path + "\0");
+        GCHandle h = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+        IntPtr db;
+        try {
+            int rc = sqlite3_open_v2(h.AddrOfPinnedObject(), out db, 2 | 4, IntPtr.Zero);
+            if (rc != 0 || db == IntPtr.Zero) throw new Exception("sqlite3_open_v2 failed rc=" + rc);
+            sqlite3_busy_timeout(db, 2000);
+            return db;
+        } finally {
+            h.Free();
+        }
+    }
+
+    static void ExecIsolatedTestDb(IntPtr db, string sql) {
+        byte[] bytes = Encoding.UTF8.GetBytes(sql + "\0");
+        GCHandle h = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+        IntPtr stmt;
+        try {
+            int rc = sqlite3_prepare_v2(db, h.AddrOfPinnedObject(), bytes.Length - 1, out stmt, IntPtr.Zero);
+            if (rc != 0) throw new Exception("sqlite3_prepare_v2 failed rc=" + rc + " sql=" + sql);
+            rc = sqlite3_step(stmt);
+            if (rc != 101 && rc != 100) throw new Exception("sqlite3_step failed rc=" + rc + " sql=" + sql);
+            sqlite3_finalize(stmt);
+        } finally {
+            h.Free();
+        }
+    }
+
+    static void VerifyBubbleRenderedOnScreen(Form bubble, string label) {
+        Check(bubble != null && bubble.IsHandleCreated && bubble.Visible && IsWindowVisible(bubble.Handle),
+            label + " HWND is visible");
+        int exStyle = GetWindowLong(bubble.Handle, GWL_EXSTYLE);
+        const int expectedEx = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
+        Check((exStyle & expectedEx) == expectedEx, label + " keeps topmost layered non-activating exStyle");
+        double alpha = (double)BubbleProp(bubble, "CurrentAlpha");
+        Check(alpha > 220.0, label + " layered alpha is opaque (" + alpha.ToString("F1") + ")");
+
+        Rectangle rect = LiveFormBounds(bubble);
+        Rectangle expectedBounds = (Rectangle)BubbleProp(bubble, "CurrentBounds");
+        Check(rect == expectedBounds && rect.Width >= 100 && rect.Height >= 28,
+            label + " GetWindowRect matches CurrentBounds (" + rect + ")");
+
+        using (var backdrop = new BackdropForm()) {
+            backdrop.FormBorderStyle = FormBorderStyle.None;
+            backdrop.ShowInTaskbar = false;
+            backdrop.StartPosition = FormStartPosition.Manual;
+            backdrop.Bounds = new Rectangle(rect.X - 6, rect.Y - 6, rect.Width + 12, rect.Height + 12);
+            backdrop.BackColor = Color.White;
+            backdrop.TopMost = true;
+            backdrop.Show();
+            SetWindowPos(bubble.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            SetWindowPos(backdrop.Handle, bubble.Handle, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            Application.DoEvents();
+            Pump(40);
+
+            int zBubble = ZOrderIndex(bubble.Handle);
+            int zBackdrop = ZOrderIndex(backdrop.Handle);
+            Check(zBubble >= 0 && zBackdrop > zBubble, label + " renders above topmost backdrop (" + zBubble + " < " + zBackdrop + ")");
+
+            using (var cap = new Bitmap(rect.Width, rect.Height, PixelFormat.Format32bppArgb)) {
+                using (var g = Graphics.FromImage(cap)) {
+                    g.CopyFromScreen(rect.Location, Point.Empty, rect.Size);
+                }
+                int darkCardPixels = 0;
+                int brightTextPixels = 0;
+                int total = rect.Width * rect.Height;
+                for (int y = 2; y < rect.Height - 2; y++) {
+                    for (int x = 2; x < rect.Width - 2; x++) {
+                        Color px = cap.GetPixel(x, y);
+                        int sum = px.R + px.G + px.B;
+                        if (sum < 90) darkCardPixels++;
+                        else if (Math.Max(px.R, Math.Max(px.G, px.B)) > 140) brightTextPixels++;
+                    }
+                }
+                Check(darkCardPixels > total / 3 && brightTextPixels >= 20,
+                    label + " draws visible black card & light text pixels on screen (dark=" + darkCardPixels + ", bright=" + brightTextPixels + ")");
+            }
+        }
+    }
+
+    static void RunCompletionBubbleIntegrationAndVisibilityTests(Rectangle a) {
+        MethodInfo mainMethod = t.GetMethod("Main", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        Check(mainMethod != null, "Shelf.Main entry point exists");
+
+        string isoRoot = Path.GetFullPath(@"work\notifyint" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(isoRoot);
+        string fakeDbPath = Path.Combine(isoRoot, "isolated_statev2.sqlite");
+        string fakeCodexHome = Path.Combine(isoRoot, "isolated_codex");
+        Directory.CreateDirectory(fakeCodexHome);
+
+        IntPtr dbInit = OpenIsolatedTestDb(fakeDbPath);
+        ExecIsolatedTestDb(dbInit, "CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT, provider_thread_id TEXT, provider TEXT, status TEXT, completed_at TEXT);");
+        ExecIsolatedTestDb(dbInit, "CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, run_id TEXT, thread_id TEXT, role TEXT, streaming INTEGER, payload_json TEXT, created_at TEXT);");
+        ExecIsolatedTestDb(dbInit, "CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT PRIMARY KEY, driver TEXT);");
+        ExecIsolatedTestDb(dbInit, "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, deleted_at TEXT);");
+        sqlite3_close_v2(dbInit);
+
+        // Anchor collapsed rail at right edge ~71.8% down (1902,661,18,160 on 1920x1080) with NO notification settings files
+        File.WriteAllText(Path.Combine(isoRoot, "dock.txt"), "1\r\n7180\r\n" + Screen.FromRectangle(a).DeviceName + "\r\n");
+
+        FieldInfo disableWatcherField = t.GetField("disableRealCodexWatcher", BindingFlags.Static | BindingFlags.NonPublic);
+        FieldInfo agentFactoryField = t.GetField("agentWatcherFactory", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        FieldInfo legacyFactoryField = t.GetField("codexWatcherFactory", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        FieldInfo t3OverrideField = t.GetField("agentWatcherT3DbOverride", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        FieldInfo codexOverrideField = t.GetField("agentWatcherCodexHomeOverride", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+
+        bool prevDisableWatcher = (bool)disableWatcherField.GetValue(null);
+        var createdMonitors = new List<FakeUsageMonitorForm>();
+
+        try {
+            agentFactoryField.SetValue(null, null);
+            legacyFactoryField.SetValue(null, null);
+            disableWatcherField.SetValue(null, false);
+            t3OverrideField.SetValue(null, fakeDbPath);
+            codexOverrideField.SetValue(null, fakeCodexHome);
+
+            f = (Form)Activator.CreateInstance(t, flags, null, new object[] { isoRoot }, null);
+            Set("mouseButtonsProvider", (Func<MouseButtons>)(() => MouseButtons.None));
+            SetAny("chatPanelFactory", (Func<Form>)(() => {
+                var m = new FakeUsageMonitorForm();
+                createdMonitors.Add(m);
+                return m;
+            }));
+
+            var focusOwner = new Form {
+                FormBorderStyle = FormBorderStyle.None,
+                ShowInTaskbar = false,
+                StartPosition = FormStartPosition.Manual,
+                Bounds = new Rectangle(a.Left + 40, a.Top + 40, 180, 60)
+            };
+            var focusBox = new TextBox { Dock = DockStyle.Top };
+            focusOwner.Controls.Add(focusBox);
+
+            var loopErrors = new List<Exception>();
+            var driver = new Timer { Interval = 40 };
+            int phaseStep = 0;
+            bool driverDone = false;
+            Stopwatch waitWatch = new Stopwatch();
+            IntPtr fgBefore = IntPtr.Zero;
+            IntPtr focusBefore = IntPtr.Zero;
+            Form activeBefore = null;
+
+            driver.Tick += delegate {
+                driver.Enabled = false;
+                try {
+                    if (phaseStep == 0) {
+                        phaseStep = 1;
+                        Check(Get("codexWatcher") != null && Get("codexWatcher").GetType().Name == "AgentCompletionWatcher",
+                            "Real AgentCompletionWatcher initialized on Shelf startup without test factory");
+                        Check(!File.Exists(Path.Combine(isoRoot, "notifications.txt")) &&
+                              !File.Exists(Path.Combine(isoRoot, "notification-previews.txt")),
+                            "No notification settings files present (default ON)");
+                        focusOwner.Show();
+                        focusOwner.Activate();
+                        focusBox.Focus();
+                        Application.DoEvents();
+                        fgBefore = GetForegroundWindow();
+                        focusBefore = GetFocus();
+                        activeBefore = Form.ActiveForm;
+
+                        IntPtr dbW = OpenIsolatedTestDb(fakeDbPath);
+                        string ts = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
+                        ExecIsolatedTestDb(dbW, "INSERT INTO orchestration_v2_projection_runs VALUES ('iso_r1','iso_t1','iso_pt1','claude','completed','" + ts + "');");
+                        ExecIsolatedTestDb(dbW, "INSERT INTO orchestration_v2_projection_messages VALUES ('iso_m1','iso_r1','iso_t1','assistant',0,'{\"text\":\"Isolated Application.Run completion check\"}','" + ts + "');");
+                        sqlite3_close_v2(dbW);
+                        waitWatch.Restart();
+                    } else if (phaseStep == 1) {
+                        Form b = GetBubbleForm();
+                        if (b != null && b.Visible && (double)BubbleProp(b, "CurrentAlpha") > 235.0) {
+                            phaseStep = 2;
+                            Rectangle railClosed = LiveBounds();
+                            Rectangle bubClosed = LiveFormBounds(b);
+                            Check(a.Contains(bubClosed) && !bubClosed.IntersectsWith(railClosed),
+                                "Collapsed rail with monitor closed places bubble cleanly in work area (" + bubClosed + ")");
+                            Check(ZOrderIndex(b.Handle) < ZOrderIndex(f.Handle),
+                                "Bubble Z-order is in front of Shelf when monitor is closed");
+                            Check(!b.ContainsFocus && Form.ActiveForm == activeBefore &&
+                                  GetForegroundWindow() == fgBefore && GetFocus() == focusBefore && focusBox.Focused,
+                                "Real watcher completion under Application.Run does not steal focus");
+                            VerifyBubbleRenderedOnScreen(b, "Collapsed rail closed-monitor");
+
+                            // Open monitor while bubble is active and verify Z-order stays on top of monitor & Shelf!
+                            RunAny("ToggleChat");
+                            waitWatch.Restart();
+                        } else if (waitWatch.ElapsedMilliseconds > 3000) {
+                            throw new Exception("Timed out waiting for real AgentCompletionWatcher bubble under Application.Run");
+                        }
+                    } else if (phaseStep == 2) {
+                        if (!(bool)Get("monitorAnimActive") && BoolProp("ChatVisible")) {
+                            phaseStep = 3;
+                            Form b = GetBubbleForm();
+                            FakeUsageMonitorForm mon = createdMonitors[0];
+                            Form backdrop = Get("monitorBackdrop") as Form;
+                            Check(b != null && b.Visible, "Bubble remains visible after Usage monitor opens");
+                            int zB = ZOrderIndex(b.Handle);
+                            int zMon = ZOrderIndex(mon.Handle);
+                            int zShelf = ZOrderIndex(f.Handle);
+                            int zBd = ZOrderIndex(backdrop.Handle);
+                            Check(zB >= 0 && zB < zMon && zMon < zShelf && zShelf < zBd,
+                                "Opening monitor keeps bubble above monitor, Shelf, and backdrop (" + zB + "<" + zMon + "<" + zShelf + "<" + zBd + ")");
+
+                            mon.Activate();
+                            Application.DoEvents();
+                            zB = ZOrderIndex(b.Handle);
+                            zMon = ZOrderIndex(mon.Handle);
+                            Check(zB >= 0 && zB < zMon,
+                                "Activating Usage monitor keeps bubble in front of monitor (" + zB + "<" + zMon + ")");
+
+                            f.Activate();
+                            Application.DoEvents();
+                            zB = ZOrderIndex(b.Handle);
+                            zMon = ZOrderIndex(mon.Handle);
+                            zShelf = ZOrderIndex(f.Handle);
+                            Check(zB >= 0 && zB < zMon && zMon < zShelf,
+                                "Activating Shelf keeps bubble in front of monitor and Shelf (" + zB + "<" + zMon + "<" + zShelf + ")");
+
+                            // Dismiss and trigger a fresh completion while monitor is already open
+                            b.GetType().GetMethod("DismissImmediate", flags).Invoke(b, null);
+                            IntPtr dbW = OpenIsolatedTestDb(fakeDbPath);
+                            string ts = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
+                            ExecIsolatedTestDb(dbW, "INSERT INTO orchestration_v2_projection_runs VALUES ('iso_r2','iso_t2','iso_pt2','gemini','completed','" + ts + "');");
+                            ExecIsolatedTestDb(dbW, "INSERT INTO orchestration_v2_projection_messages VALUES ('iso_m2','iso_r2','iso_t2','assistant',0,'{\"text\":\"Isolated open-monitor bubble check\"}','" + ts + "');");
+                            sqlite3_close_v2(dbW);
+                            waitWatch.Restart();
+                        } else if (waitWatch.ElapsedMilliseconds > 1500) {
+                            throw new Exception("Timed out waiting for Usage monitor to open");
+                        }
+                    } else if (phaseStep == 3) {
+                        Form b = GetBubbleForm();
+                        if (b != null && b.Visible && (double)BubbleProp(b, "CurrentAlpha") > 235.0) {
+                            phaseStep = 4;
+                            FakeUsageMonitorForm mon = createdMonitors[0];
+                            Rectangle monRect = LiveFormBounds(mon);
+                            Rectangle bubOpen = LiveFormBounds(b);
+                            Check(a.Contains(bubOpen) && !bubOpen.IntersectsWith(monRect),
+                                "Open-monitor bubble sits outside monitor bounds (" + bubOpen + " vs " + monRect + ")");
+                            VerifyBubbleRenderedOnScreen(b, "Open-monitor");
+
+                            // Right-click 'Test notification' with monitor OPEN
+                            Run("MenuAt", new Point(4, 4), -1);
+                            Application.DoEvents();
+                            var menuStrip = (ContextMenuStrip)Get("menu");
+                            ToolStripItem testItem = FindContextMenuItem(menuStrip, "Test notification");
+                            Check(testItem != null, "Context menu includes 'Test notification' item");
+                            b.GetType().GetMethod("DismissImmediate", flags).Invoke(b, null);
+                            testItem.PerformClick();
+                            Application.DoEvents();
+                            waitWatch.Restart();
+                        } else if (waitWatch.ElapsedMilliseconds > 3000) {
+                            throw new Exception("Timed out waiting for open-monitor AgentCompletionWatcher bubble");
+                        }
+                    } else if (phaseStep == 4) {
+                        Form b = GetBubbleForm();
+                        if (b != null && b.Visible && (double)BubbleProp(b, "CurrentAlpha") > 235.0) {
+                            phaseStep = 5;
+                            FakeUsageMonitorForm mon = createdMonitors[0];
+                            Check(ZOrderIndex(b.Handle) < ZOrderIndex(mon.Handle),
+                                "'Test notification' with monitor open stays above monitor after menu closes");
+                            VerifyBubbleRenderedOnScreen(b, "Test notification (monitor open)");
+
+                            // Close monitor and test 'Test notification' with monitor CLOSED and Agent notifications OFF
+                            RunAny("ToggleChat");
+                            waitWatch.Restart();
+                        } else if (waitWatch.ElapsedMilliseconds > 1500) {
+                            throw new Exception("Timed out waiting for Test notification bubble (monitor open)");
+                        }
+                    } else if (phaseStep == 5) {
+                        if (!(bool)Get("monitorAnimActive") && !BoolProp("ChatVisible")) {
+                            phaseStep = 6;
+                            Form b = GetBubbleForm();
+                            Run("MenuAt", new Point(4, 4), -1);
+                            Application.DoEvents();
+                            var menuStrip = (ContextMenuStrip)Get("menu");
+                            ToolStripMenuItem notifyToggle = FindContextMenuItem(menuStrip, "Agent notifications") as ToolStripMenuItem;
+                            notifyToggle.PerformClick();
+                            Application.DoEvents();
+                            Check(!b.Visible, "Notifications muted before Test notification preview");
+
+                            Run("MenuAt", new Point(4, 4), -1);
+                            Application.DoEvents();
+                            menuStrip = (ContextMenuStrip)Get("menu");
+                            ToolStripItem testItem = FindContextMenuItem(menuStrip, "Test notification");
+                            testItem.PerformClick();
+                            Application.DoEvents();
+                            waitWatch.Restart();
+                        } else if (waitWatch.ElapsedMilliseconds > 1500) {
+                            throw new Exception("Timed out waiting for Usage monitor to close");
+                        }
+                    } else if (phaseStep == 6) {
+                        Form b = GetBubbleForm();
+                        if (b != null && b.Visible && (double)BubbleProp(b, "CurrentAlpha") > 235.0) {
+                            phaseStep = 7;
+                            VerifyBubbleRenderedOnScreen(b, "Test notification (monitor closed)");
+                            Check((string)BubbleProp(b, "CurrentPreview") != "",
+                                "Test notification shows sample preview when Show reply previews is ON");
+
+                            // With Show reply previews OFF, Test notification previews compact pill
+                            Run("MenuAt", new Point(4, 4), -1);
+                            Application.DoEvents();
+                            var menuStrip = (ContextMenuStrip)Get("menu");
+                            ToolStripMenuItem previewToggle = FindContextMenuItem(menuStrip, "Show reply previews") as ToolStripMenuItem;
+                            previewToggle.PerformClick();
+                            Application.DoEvents();
+                            b.GetType().GetMethod("DismissImmediate", flags).Invoke(b, null);
+
+                            Run("MenuAt", new Point(4, 4), -1);
+                            Application.DoEvents();
+                            menuStrip = (ContextMenuStrip)Get("menu");
+                            FindContextMenuItem(menuStrip, "Test notification").PerformClick();
+                            Application.DoEvents();
+                            waitWatch.Restart();
+                        } else if (waitWatch.ElapsedMilliseconds > 1500) {
+                            throw new Exception("Timed out waiting for Test notification bubble (monitor closed)");
+                        }
+                    } else if (phaseStep == 7) {
+                        Form b = GetBubbleForm();
+                        if (b != null && b.Visible && (double)BubbleProp(b, "CurrentAlpha") > 235.0) {
+                            phaseStep = 8;
+                            Check((string)BubbleProp(b, "DisplayText") == "Codex finished",
+                                "Test notification respects Show reply previews OFF with compact pill");
+                            VerifyBubbleRenderedOnScreen(b, "Test notification (compact pill)");
+                            driverDone = true;
+                            driver.Stop();
+                            focusOwner.Close();
+                            f.Close();
+                        } else if (waitWatch.ElapsedMilliseconds > 1500) {
+                            throw new Exception("Timed out waiting for Test notification compact pill");
+                        }
+                    }
+                } catch (Exception ex) {
+                    driverDone = true;
+                    loopErrors.Add(ex);
+                    driver.Stop();
+                    if (!focusOwner.IsDisposed) focusOwner.Close();
+                    if (!f.IsDisposed) f.Close();
+                } finally {
+                    if (!driverDone && !f.IsDisposed) driver.Enabled = true;
+                }
+            };
+
+            driver.Start();
+            Application.Run(f);
+            if (loopErrors.Count > 0) throw loopErrors[0];
+
+            // Verify left-monitor negative coordinates (-1600, 0) ComputeBounds + live secondary screen if present
+            Type bubbleType = asm.GetType("CompletionBubble");
+            Type edgeEnum = bubbleType.GetNestedType("AnchorEdge", BindingFlags.NonPublic | BindingFlags.Public);
+            MethodInfo computeBounds = bubbleType.GetMethod("ComputeBounds", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+            Rectangle leftWork = new Rectangle(-1600, 0, 1600, 1152);
+            Rectangle leftTab = new Rectangle(-1600, 500, 18, 160);
+            Rectangle rightTabOnLeftMon = new Rectangle(-18, 500, 18, 160);
+            Rectangle leftRes = (Rectangle)computeBounds.Invoke(null, new object[] {
+                new Size(264, 58), Enum.ToObject(edgeEnum, 0), leftTab, leftWork, Rectangle.Empty
+            });
+            Rectangle rightRes = (Rectangle)computeBounds.Invoke(null, new object[] {
+                new Size(264, 58), Enum.ToObject(edgeEnum, 1), rightTabOnLeftMon, leftWork, Rectangle.Empty
+            });
+            Check(leftWork.Contains(leftRes) && !leftRes.IntersectsWith(leftTab),
+                "Left monitor (-1600,0) left-edge bubble bounds stay inside work area (" + leftRes + ")");
+            Check(leftWork.Contains(rightRes) && !rightRes.IntersectsWith(rightTabOnLeftMon),
+                "Left monitor (-1600,0) right-edge bubble bounds stay inside work area (" + rightRes + ")");
+
+            Screen secondaryLeft = null;
+            foreach (Screen sc in Screen.AllScreens) {
+                if (sc.WorkingArea.X < 0) { secondaryLeft = sc; break; }
+            }
+            if (secondaryLeft != null) {
+                agentFactoryField.SetValue(null, (Func<Action<string, string>, IDisposable>)(cb => new FakeAgentCompletionWatcher(cb)));
+                Open(Path.GetFullPath(@"work\notifyleft" + Guid.NewGuid().ToString("N")));
+                Rectangle lw = secondaryLeft.WorkingArea;
+                Run("MoveTo", new Point(lw.Left, lw.Top + lw.Height / 2));
+                Run("MenuAt", new Point(4, 4), -1);
+                Application.DoEvents();
+                FindContextMenuItem((ContextMenuStrip)Get("menu"), "Test notification").PerformClick();
+                PumpUntil(() => {
+                    Form lb = GetBubbleForm();
+                    return lb != null && lb.Visible && (double)BubbleProp(lb, "CurrentAlpha") > 235.0;
+                }, 1000);
+                Form leftBubble = GetBubbleForm();
+                Check(lw.Contains(LiveFormBounds(leftBubble)),
+                    "Secondary left monitor live bubble sits inside negative-X working area (" + LiveFormBounds(leftBubble) + ")");
+                VerifyBubbleRenderedOnScreen(leftBubble, "Secondary left monitor");
+                f.Close();
+            }
+        } finally {
+            disableWatcherField.SetValue(null, prevDisableWatcher);
+            agentFactoryField.SetValue(null, null);
+            legacyFactoryField.SetValue(null, null);
+            t3OverrideField.SetValue(null, null);
+            codexOverrideField.SetValue(null, null);
             if (f != null && !f.IsDisposed) f.Close();
         }
     }

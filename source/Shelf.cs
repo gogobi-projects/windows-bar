@@ -379,6 +379,8 @@ sealed partial class Shelf : Form
         string.Equals(Environment.GetEnvironmentVariable("FILEBANK_NO_REAL_AGENT_WATCHER"), "1", StringComparison.Ordinal);
     internal static Func<Action, IDisposable> codexWatcherFactory = null;
     internal static Func<Action<string, string>, IDisposable> agentWatcherFactory = null;
+    internal static string agentWatcherT3DbOverride = null;
+    internal static string agentWatcherCodexHomeOverride = null;
     IDisposable codexWatcher;
     CompletionBubble completionBubble;
     volatile bool codexNotificationsEnabled = true;
@@ -645,6 +647,10 @@ sealed partial class Shelf : Form
         }
         if (disableRealCodexWatcher)
             return;
+        if (!string.IsNullOrEmpty(agentWatcherT3DbOverride) || !string.IsNullOrEmpty(agentWatcherCodexHomeOverride)) {
+            codexWatcher = new AgentCompletionWatcher(OnAgentCompletedFromWatcher, agentWatcherT3DbOverride, agentWatcherCodexHomeOverride);
+            return;
+        }
         codexWatcher = new AgentCompletionWatcher(OnAgentCompletedFromWatcher);
     }
 
@@ -736,7 +742,16 @@ sealed partial class Shelf : Form
     }
 
     Rectangle CurrentAvoidRectForBubble() {
-        return ChatVisible ? chatPanel.Bounds : Rectangle.Empty;
+        return IsMonitorVisualActive && chatPanel != null && !chatPanel.IsDisposed && chatPanel.Visible
+            ? chatPanel.Bounds
+            : Rectangle.Empty;
+    }
+
+    void SyncBubbleZOrder() {
+        if (uiResourcesDisposed || IsDisposed || Disposing) return;
+        if (completionBubble != null && !completionBubble.IsDisposed && completionBubble.Visible && completionBubble.IsHandleCreated) {
+            completionBubble.EnsureTopMostNoActivate();
+        }
     }
 
     void ShowCompletionBubble(string provider, string preview) {
@@ -744,6 +759,16 @@ sealed partial class Shelf : Form
         if (bubble == null || bubble.IsDisposed) return;
         bubble.SetShowPreviews(showReplyPreviews);
         bubble.Notify(provider, preview, ToBubbleAnchorEdge(), LiveBounds(), area, CurrentAvoidRectForBubble());
+        if (IsMonitorVisualActive) SyncMonitorZOrder();
+        else SyncBubbleZOrder();
+    }
+
+    void TriggerTestNotification() {
+        if (uiResourcesDisposed || IsDisposed || Disposing) return;
+        string preview = showReplyPreviews
+            ? "Sample notification preview. Agent completions appear here."
+            : string.Empty;
+        ShowCompletionBubble("Codex", preview);
     }
 
     void UpdateCompletionBubblePosition() {
@@ -1002,6 +1027,7 @@ sealed partial class Shelf : Form
     protected override void OnActivated(EventArgs e) {
         base.OnActivated(e);
         if (IsMonitorVisualActive) SyncMonitorZOrder();
+        else SyncBubbleZOrder();
         SyncHotkeys();
     }
 
@@ -1994,6 +2020,7 @@ sealed partial class Shelf : Form
         previewItem.Checked = showReplyPreviews;
         previewItem.Click += (s, e) => SetShowReplyPreviews(!showReplyPreviews);
         menu.Items.Add(previewItem);
+        menu.Items.Add("Test notification", null, (s, e) => TriggerTestNotification());
         menu.Items.Add("Exit File Bank", null, (s, e) => Close());
     }
 
@@ -2015,6 +2042,8 @@ sealed partial class Shelf : Form
                         hoverScrollbar = nextScrollHover;
                         PresentFrame();
                     }
+                    if (IsMonitorVisualActive) SyncMonitorZOrder();
+                    else SyncBubbleZOrder();
                     SyncHotkeys();
                 }
             };
@@ -2951,6 +2980,7 @@ sealed partial class Shelf : Form
         if (panel == null || wiredChatPanel != panel) return;
         panel.VisibleChanged -= OnChatPanelVisibleChanged;
         panel.Disposed -= OnChatPanelDisposed;
+        panel.Activated -= OnChatPanelActivated;
         wiredChatPanel = null;
     }
 
@@ -2966,8 +2996,15 @@ sealed partial class Shelf : Form
             wiredChatPanel = chatPanel;
             wiredChatPanel.VisibleChanged += OnChatPanelVisibleChanged;
             wiredChatPanel.Disposed += OnChatPanelDisposed;
+            wiredChatPanel.Activated += OnChatPanelActivated;
         }
         return chatPanel;
+    }
+
+    void OnChatPanelActivated(object sender, EventArgs e) {
+        if (uiResourcesDisposed || IsDisposed || Disposing) return;
+        if (IsMonitorVisualActive) SyncMonitorZOrder();
+        else SyncBubbleZOrder();
     }
 
     Rectangle ComputeCollapsedRailScreenBounds() {
@@ -3218,17 +3255,25 @@ sealed partial class Shelf : Form
 
     void SyncMonitorZOrder() {
         if (uiResourcesDisposed || IsDisposed || Disposing || !IsHandleCreated) return;
+        bool bubbleVis = completionBubble != null && !completionBubble.IsDisposed && completionBubble.Visible && completionBubble.IsHandleCreated;
         bool panelVis = chatPanel != null && !chatPanel.IsDisposed && chatPanel.Visible && chatPanel.IsHandleCreated;
         bool backdropVis = monitorBackdrop != null && !monitorBackdrop.IsDisposed && monitorBackdrop.Visible && monitorBackdrop.IsHandleCreated;
-        if (!backdropVis) return;
-
-        IntPtr insertAfter = Handle;
-        if (panelVis) {
-            SetWindowPos(chatPanel.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-            SetWindowPos(Handle, chatPanel.Handle, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-            insertAfter = Handle;
+        if (!backdropVis) {
+            if (bubbleVis) completionBubble.EnsureTopMostNoActivate();
+            return;
         }
-        SetWindowPos(monitorBackdrop.Handle, insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+
+        IntPtr insertAfter = HWND_TOPMOST;
+        if (bubbleVis) {
+            completionBubble.EnsureTopMostNoActivate();
+            insertAfter = completionBubble.Handle;
+        }
+        if (panelVis) {
+            SetWindowPos(chatPanel.Handle, insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            insertAfter = chatPanel.Handle;
+        }
+        SetWindowPos(Handle, insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        SetWindowPos(monitorBackdrop.Handle, Handle, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 
     void UpdateMonitorAnimationVisuals() {
@@ -3354,8 +3399,8 @@ sealed partial class Shelf : Form
         monitorAnimActive = true;
 
         UpdateMonitorAnimationVisuals();
-        SyncMonitorZOrder();
         panel.Activate();
+        SyncMonitorZOrder();
 
         Expand(false);
         SyncAnimationClock();
