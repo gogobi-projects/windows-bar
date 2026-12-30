@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -10,6 +12,11 @@ using System.Threading;
 
 internal sealed class Bank
 {
+    internal const int MaxClipboardImageBytes = 64 * 1024 * 1024;
+    internal const int MaxImageDimension = 16384;
+    internal const long MaxImagePixels = 64L * 1024 * 1024;
+    static readonly byte[] PngSignature = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+
     internal interface IPasteDataObject
     {
         bool GetDataPresent(string format, bool autoConvert);
@@ -19,13 +26,26 @@ internal sealed class Bank
     internal sealed class PastePayload
     {
         public string[] Paths { get; private set; }
+        public byte[] PngBytes { get; private set; }
         public string Text { get; private set; }
 
         public PastePayload(string[] paths, string text)
+            : this(paths, null, text)
+        {
+        }
+
+        public PastePayload(string[] paths, byte[] pngBytes, string text)
         {
             Paths = paths;
+            PngBytes = pngBytes;
             Text = text;
         }
+    }
+
+    sealed class StampSequence
+    {
+        public string LastStamp;
+        public int LastSeq;
     }
 
     public static readonly TimeSpan MinArchiveGrace = TimeSpan.FromHours(24);
@@ -34,8 +54,8 @@ internal sealed class Bank
     readonly string archivePath;
     readonly object index = new object();
     long lastTick;
-    string lastTextStamp;
-    int lastTextSeq;
+    readonly StampSequence textSequence = new StampSequence();
+    readonly StampSequence imageSequence = new StampSequence();
 
     public Bank(string root)
     {
@@ -206,7 +226,7 @@ internal sealed class Bank
         }
     }
 
-    string NextUniqueTextFileNameLocked()
+    string NextUniqueStampedFileNameLocked(string prefix, string extension, StampSequence sequence)
     {
         var existingNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var dir in root.GetDirectories())
@@ -217,40 +237,37 @@ internal sealed class Bank
         }
 
         string stamp = DateTime.Now.ToString("yyyy-MM-dd HH-mm-ss", CultureInfo.InvariantCulture);
-        if (!string.Equals(lastTextStamp, stamp, StringComparison.Ordinal))
+        if (!string.Equals(sequence.LastStamp, stamp, StringComparison.Ordinal))
         {
-            lastTextStamp = stamp;
-            lastTextSeq = 0;
+            sequence.LastStamp = stamp;
+            sequence.LastSeq = 0;
         }
 
-        int seq = lastTextSeq + 1;
+        int seq = sequence.LastSeq + 1;
         while (true)
         {
             string candidate = seq == 1
-                ? "Text " + stamp + ".txt"
-                : "Text " + stamp + " (" + seq.ToString(CultureInfo.InvariantCulture) + ").txt";
+                ? prefix + stamp + extension
+                : prefix + stamp + " (" + seq.ToString(CultureInfo.InvariantCulture) + ")" + extension;
             if (!existingNames.Contains(candidate))
             {
-                lastTextSeq = seq;
+                sequence.LastSeq = seq;
                 return candidate;
             }
             seq++;
         }
     }
 
-    public FileSystemInfo AddText(string text)
+    FileInfo AddGeneratedFile(byte[] content, string prefix, string extension, StampSequence sequence)
     {
-        if (string.IsNullOrEmpty(text))
-            throw new ArgumentException("Clipboard does not contain text.", "text");
-
         var staging = root.CreateSubdirectory("." + Guid.NewGuid().ToString("N"));
         string tempPath = Path.Combine(staging.FullName, "paste.tmp");
         try
         {
-            File.WriteAllText(tempPath, text, new UTF8Encoding(false));
+            File.WriteAllBytes(tempPath, content);
             lock (index)
             {
-                string fileName = NextUniqueTextFileNameLocked();
+                string fileName = NextUniqueStampedFileNameLocked(prefix, extension, sequence);
                 string stagedFile = Path.Combine(staging.FullName, fileName);
                 File.Move(tempPath, stagedFile);
                 string destination = NextEntryPath(root.FullName);
@@ -265,6 +282,21 @@ internal sealed class Bank
         }
     }
 
+    public FileSystemInfo AddText(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+            throw new ArgumentException("Clipboard does not contain text.", "text");
+        return AddGeneratedFile(new UTF8Encoding(false).GetBytes(text), "Text ", ".txt", textSequence);
+    }
+
+    public FileSystemInfo AddPng(byte[] pngBytes)
+    {
+        byte[] validated = ValidateAndTrimPngBytes(pngBytes);
+        if (validated == null)
+            throw new ArgumentException("Clipboard does not contain a valid PNG image.", "pngBytes");
+        return AddGeneratedFile(validated, "Image ", ".png", imageSequence);
+    }
+
     internal static PastePayload ExtractPastePayload(IPasteDataObject data)
     {
         if (data == null) return null;
@@ -274,12 +306,270 @@ internal sealed class Bank
             object raw = data.GetData("FileDrop", true);
             var paths = ExtractDropPaths(raw);
             if (paths.Length > 0)
-                return new PastePayload(paths, null);
+                return new PastePayload(paths, null, null);
         }
+
+        byte[] pngBytes = ExtractImageAsPngBytes(data);
+        if (pngBytes != null && pngBytes.Length > 0)
+            return new PastePayload(null, pngBytes, null);
 
         string text = ExtractPlainText(data);
         if (!string.IsNullOrEmpty(text))
-            return new PastePayload(null, text);
+            return new PastePayload(null, null, text);
+
+        return null;
+    }
+
+    static bool IsValidImageDimensions(int width, int height)
+    {
+        return width > 0 && height > 0 &&
+            width <= MaxImageDimension && height <= MaxImageDimension &&
+            (long)width * height <= MaxImagePixels;
+    }
+
+    static uint ReadBigEndianUInt32(byte[] data, int offset)
+    {
+        return ((uint)data[offset] << 24) |
+            ((uint)data[offset + 1] << 16) |
+            ((uint)data[offset + 2] << 8) |
+            data[offset + 3];
+    }
+
+    static bool MatchesTag(byte[] data, int offset, byte a, byte b, byte c, byte d)
+    {
+        return data[offset] == a && data[offset + 1] == b && data[offset + 2] == c && data[offset + 3] == d;
+    }
+
+    internal static byte[] ValidateAndTrimPngBytes(byte[] raw)
+    {
+        if (raw == null || raw.Length < 45 || raw.Length > MaxClipboardImageBytes) return null;
+        for (int i = 0; i < PngSignature.Length; i++)
+        {
+            if (raw[i] != PngSignature[i]) return null;
+        }
+
+        int offset = 8;
+        if (offset + 25 > raw.Length) return null;
+        uint ihdrLen = ReadBigEndianUInt32(raw, offset);
+        if (ihdrLen != 13 || !MatchesTag(raw, offset + 4, (byte)'I', (byte)'H', (byte)'D', (byte)'R'))
+            return null;
+        if (raw[offset + 8] >= 0x80 || raw[offset + 12] >= 0x80) return null;
+        int width = (int)ReadBigEndianUInt32(raw, offset + 8);
+        int height = (int)ReadBigEndianUInt32(raw, offset + 12);
+        if (!IsValidImageDimensions(width, height)) return null;
+
+        bool sawIdat = false;
+        int endLength = -1;
+        while (offset + 12 <= raw.Length)
+        {
+            uint chunkLen = ReadBigEndianUInt32(raw, offset);
+            if (chunkLen > MaxClipboardImageBytes) return null;
+            long nextOffset = (long)offset + 12L + chunkLen;
+            if (nextOffset > raw.Length) return null;
+
+            if (MatchesTag(raw, offset + 4, (byte)'I', (byte)'D', (byte)'A', (byte)'T'))
+            {
+                if (chunkLen > 0) sawIdat = true;
+            }
+            else if (MatchesTag(raw, offset + 4, (byte)'I', (byte)'E', (byte)'N', (byte)'D'))
+            {
+                if (chunkLen != 0 || !sawIdat) return null;
+                endLength = (int)nextOffset;
+                break;
+            }
+            offset = (int)nextOffset;
+        }
+
+        if (endLength < 45) return null;
+        var trimmed = new byte[endLength];
+        Buffer.BlockCopy(raw, 0, trimmed, 0, endLength);
+
+        try
+        {
+            using (var ms = new MemoryStream(trimmed, false))
+            using (var img = Image.FromStream(ms, false, true))
+            {
+                if (!img.RawFormat.Equals(ImageFormat.Png)) return null;
+                if (img.Width != width || img.Height != height) return null;
+            }
+            return trimmed;
+        }
+        catch (ArgumentException) { return null; }
+        catch (ExternalException) { return null; }
+        catch (OutOfMemoryException) { return null; }
+        catch (IOException) { return null; }
+    }
+
+    static byte[] ReadStreamBounded(Stream stream, int maxBytes)
+    {
+        if (stream == null || !stream.CanRead) return null;
+        if (stream.CanSeek)
+        {
+            long remaining = stream.Length - stream.Position;
+            if (remaining <= 0 || remaining > maxBytes) return null;
+        }
+
+        var buffer = new byte[81920];
+        int initialCapacity = stream.CanSeek ? (int)(stream.Length - stream.Position) : 0;
+        using (var ms = new MemoryStream(initialCapacity))
+        {
+            int total = 0;
+            while (true)
+            {
+                int read = stream.Read(buffer, 0, buffer.Length);
+                if (read <= 0) break;
+                if (read > maxBytes - total) return null;
+                ms.Write(buffer, 0, read);
+                total += read;
+            }
+            return total > 0 ? ms.ToArray() : null;
+        }
+    }
+
+    static byte[] ExtractRawBytes(object raw, int maxBytes)
+    {
+        if (raw == null) return null;
+        var bytes = raw as byte[];
+        if (bytes != null)
+            return bytes.Length > 0 && bytes.Length <= maxBytes ? bytes : null;
+        var stream = raw as Stream;
+        if (stream != null)
+        {
+            try { return ReadStreamBounded(stream, maxBytes); }
+            catch (IOException) { return null; }
+            catch (ObjectDisposedException) { return null; }
+            catch (NotSupportedException) { return null; }
+        }
+        return null;
+    }
+
+    static byte[] EncodeImageToPngBytes(Image image)
+    {
+        if (image == null) return null;
+        try
+        {
+            if (!IsValidImageDimensions(image.Width, image.Height)) return null;
+            using (var ms = new MemoryStream())
+            {
+                image.Save(ms, ImageFormat.Png);
+                if (ms.Length <= 0 || ms.Length > MaxClipboardImageBytes) return null;
+                return ms.ToArray();
+            }
+        }
+        catch (ArgumentException) { return null; }
+        catch (ExternalException) { return null; }
+        catch (OutOfMemoryException) { return null; }
+        catch (IOException) { return null; }
+        catch (InvalidOperationException) { return null; }
+    }
+
+    internal static byte[] DecodeDibToPngBytes(byte[] dib)
+    {
+        if (dib == null || dib.Length < 16 || dib.Length > MaxClipboardImageBytes) return null;
+        int biSize = BitConverter.ToInt32(dib, 0);
+        int width;
+        int height;
+        long offset;
+
+        if (biSize == 12)
+        {
+            width = BitConverter.ToUInt16(dib, 4);
+            height = BitConverter.ToUInt16(dib, 6);
+            ushort planes = BitConverter.ToUInt16(dib, 8);
+            ushort bitCount = BitConverter.ToUInt16(dib, 10);
+            if (planes != 1 || !IsValidImageDimensions(width, height)) return null;
+            if (bitCount != 1 && bitCount != 4 && bitCount != 8 && bitCount != 24) return null;
+            int paletteEntries = bitCount <= 8 ? (1 << bitCount) : 0;
+            offset = 14L + 12L + paletteEntries * 3L;
+        }
+        else if (biSize >= 40 && biSize <= 256 && dib.Length >= biSize)
+        {
+            width = BitConverter.ToInt32(dib, 4);
+            int rawHeight = BitConverter.ToInt32(dib, 8);
+            height = rawHeight == int.MinValue ? 0 : Math.Abs(rawHeight);
+            ushort planes = BitConverter.ToUInt16(dib, 12);
+            ushort bitCount = BitConverter.ToUInt16(dib, 14);
+            uint compression = BitConverter.ToUInt32(dib, 16);
+            uint clrUsed = BitConverter.ToUInt32(dib, 32);
+            if (planes != 1 || !IsValidImageDimensions(width, height)) return null;
+            if (bitCount != 1 && bitCount != 4 && bitCount != 8 && bitCount != 16 && bitCount != 24 && bitCount != 32)
+                return null;
+            if (compression > 3) return null;
+            long masksSize = (biSize == 40 && compression == 3) ? 12L : 0L;
+            uint paletteEntries = bitCount <= 8
+                ? (clrUsed > 0 ? Math.Min(clrUsed, 256u) : (1u << bitCount))
+                : (clrUsed <= 256 ? clrUsed : 0u);
+            offset = 14L + biSize + masksSize + paletteEntries * 4L;
+        }
+        else
+        {
+            return null;
+        }
+
+        if (dib.Length < offset - 14L) return null;
+        long totalSize = 14L + dib.Length;
+        if (totalSize > int.MaxValue || offset > int.MaxValue) return null;
+
+        try
+        {
+            using (var bmpStream = new MemoryStream((int)totalSize))
+            {
+                bmpStream.WriteByte((byte)'B');
+                bmpStream.WriteByte((byte)'M');
+                bmpStream.Write(BitConverter.GetBytes((int)totalSize), 0, 4);
+                bmpStream.Write(new byte[4], 0, 4);
+                bmpStream.Write(BitConverter.GetBytes((int)offset), 0, 4);
+                bmpStream.Write(dib, 0, dib.Length);
+                bmpStream.Position = 0;
+
+                using (var img = Image.FromStream(bmpStream, false, true))
+                {
+                    if (img.Width != width || img.Height != height) return null;
+                    return EncodeImageToPngBytes(img);
+                }
+            }
+        }
+        catch (ArgumentException) { return null; }
+        catch (ExternalException) { return null; }
+        catch (OutOfMemoryException) { return null; }
+        catch (IOException) { return null; }
+    }
+
+    static byte[] TryExtractPngFormat(IPasteDataObject data, string format)
+    {
+        if (!data.GetDataPresent(format, false)) return null;
+        byte[] raw = ExtractRawBytes(data.GetData(format, false), MaxClipboardImageBytes);
+        return ValidateAndTrimPngBytes(raw);
+    }
+
+    static byte[] ExtractImageAsPngBytes(IPasteDataObject data)
+    {
+        byte[] png = TryExtractPngFormat(data, "PNG");
+        if (png != null) return png;
+
+        png = TryExtractPngFormat(data, "image/png");
+        if (png != null) return png;
+
+        if (data.GetDataPresent("Bitmap", false))
+        {
+            var bmp = data.GetData("Bitmap", false) as Image;
+            byte[] encoded = EncodeImageToPngBytes(bmp);
+            if (encoded != null) return encoded;
+        }
+
+        if (data.GetDataPresent("DeviceIndependentBitmap", false))
+        {
+            object rawDib = data.GetData("DeviceIndependentBitmap", false);
+            var dibImage = rawDib as Image;
+            if (dibImage != null)
+            {
+                byte[] encoded = EncodeImageToPngBytes(dibImage);
+                if (encoded != null) return encoded;
+            }
+            byte[] dibBytes = ExtractRawBytes(rawDib, MaxClipboardImageBytes);
+            byte[] decoded = DecodeDibToPngBytes(dibBytes);
+            if (decoded != null) return decoded;
+        }
 
         return null;
     }
@@ -337,14 +627,21 @@ internal sealed class Bank
         if (maxAttempts < 1) maxAttempts = 1;
         for (int attempt = 1; ; attempt++)
         {
+            IPasteDataObject data = null;
             try
             {
-                return ExtractPastePayload(readDataObject());
+                data = readDataObject();
+                return ExtractPastePayload(data);
             }
             catch (ExternalException)
             {
                 if (attempt >= maxAttempts) throw;
                 if (delayMs > 0) Thread.Sleep(delayMs);
+            }
+            finally
+            {
+                var disposable = data as IDisposable;
+                if (disposable != null) disposable.Dispose();
             }
         }
     }
@@ -360,6 +657,8 @@ internal sealed class Bank
                 added.Add(Add(payload.Paths[i]));
             return added.ToArray();
         }
+        if (payload.PngBytes != null && payload.PngBytes.Length > 0)
+            return new FileSystemInfo[] { AddPng(payload.PngBytes) };
         if (!string.IsNullOrEmpty(payload.Text))
             return new FileSystemInfo[] { AddText(payload.Text) };
         return new FileSystemInfo[0];

@@ -20,6 +20,14 @@ sealed partial class Shelf
     const int MaxPendingShellQueue = 64;
     const string FolderIconKey = "<DIR>";
 
+    const int CardThumbMaxWidth = 86;
+    const int CardThumbMaxHeight = 60;
+    const float CardThumbCornerRadius = 6f;
+    const int MaxPreviewSide = 4096;
+    const long MaxPictureFileBytes = 64L * 1024L * 1024L;
+    const uint MaxPictureSourceSide = 16384u;
+    const ulong MaxPictureSourcePixels = 64UL * 1024UL * 1024UL;
+
     // 20% smaller than original 64x52 folder and 48x56 file icons.
     const int FolderBitmapWidth = 52;
     const int FolderBitmapHeight = 42;
@@ -80,6 +88,7 @@ sealed partial class Shelf
         public string Key;
         public string FullPath;
         public string Ext;
+        public bool IsPicture;
     }
 
     readonly Dictionary<string, LinkedListNode<IconCacheEntry>> iconLookup =
@@ -645,7 +654,10 @@ sealed partial class Shelf
             return GetOrCreateFallbackIcon(FolderIconKey, true);
 
         string ext = NormalizeExtension(item.Extension);
-        string key = BuildShellCacheKey(item.FullName, ext);
+        bool isPicture = IsPictureExtension(ext);
+        string key = isPicture
+            ? BuildPictureCacheKey(item)
+            : BuildShellCacheKey(item.FullName, ext);
 
         LinkedListNode<IconCacheEntry> existing;
         if (iconLookup.TryGetValue(key, out existing))
@@ -658,8 +670,49 @@ sealed partial class Shelf
             return existing.Value.Image;
         }
 
-        EnqueueShellIconRequest(key, item.FullName, ext);
+        EnqueueShellIconRequest(key, item.FullName, ext, isPicture);
         return GetOrCreateFallbackIcon(ext.Length == 0 ? "FILE" : ext, false);
+    }
+
+    internal static bool IsPictureFile(FileSystemInfo item)
+    {
+        if (item == null || item is DirectoryInfo)
+            return false;
+        return IsPictureExtension(NormalizeExtension(item.Extension));
+    }
+
+    static bool IsPictureExtension(string ext)
+    {
+        switch (ext)
+        {
+            case "PNG":
+            case "JPG":
+            case "JPEG":
+            case "JFIF":
+            case "JPE":
+            case "GIF":
+            case "BMP":
+            case "DIB":
+            case "TIF":
+            case "TIFF":
+            case "WEBP":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    static string BuildPictureCacheKey(FileSystemInfo item)
+    {
+        string fullPath = item.FullName ?? string.Empty;
+        try
+        {
+            var fi = item as FileInfo;
+            if (fi != null && fi.Exists)
+                return "PIC:" + fullPath + "|" + fi.Length + "|" + fi.LastWriteTimeUtc.Ticks;
+        }
+        catch { }
+        return "PIC:" + fullPath;
     }
 
     static string BuildShellCacheKey(string fullPath, string ext)
@@ -731,7 +784,7 @@ sealed partial class Shelf
         }
     }
 
-    void EnqueueShellIconRequest(string key, string fullPath, string ext)
+    void EnqueueShellIconRequest(string key, string fullPath, string ext, bool isPicture)
     {
         if (string.IsNullOrEmpty(fullPath)) return;
         lock (shellSync)
@@ -746,7 +799,7 @@ sealed partial class Shelf
             if (shellWakeEvent == null) return;
 
             shellPendingKeys.Add(key);
-            shellQueue.Enqueue(new ShellIconRequest { Key = key, FullPath = fullPath, Ext = ext });
+            shellQueue.Enqueue(new ShellIconRequest { Key = key, FullPath = fullPath, Ext = ext, IsPicture = isPicture });
             shellWakeEvent.Set();
         }
     }
@@ -791,7 +844,9 @@ sealed partial class Shelf
             Bitmap bmp = null;
             try
             {
-                bmp = LoadShellIconOffUiThread(req.FullPath, req.Ext);
+                bmp = req.IsPicture
+                    ? LoadCardPictureThumbnailOffUiThread(req.FullPath, req.Ext)
+                    : LoadShellIconOffUiThread(req.FullPath, req.Ext);
             }
             catch
             {
@@ -1302,61 +1357,10 @@ sealed partial class Shelf
 
     static Bitmap CopyHBitmapTo32bpp(IntPtr hbm, int targetSize)
     {
-        GDI_BITMAP bm;
-        if (GetObject(hbm, Marshal.SizeOf(typeof(GDI_BITMAP)), out bm) == 0 ||
-            bm.bmWidth <= 0 || bm.bmHeight <= 0)
-            return null;
+        Bitmap raw = ReadHBitmapAs32bpp(hbm);
+        if (raw == null) return null;
 
-        int w = bm.bmWidth;
-        int h = bm.bmHeight;
-        var bmi = new GDI_BITMAPINFOHEADER
-        {
-            biSize = Marshal.SizeOf(typeof(GDI_BITMAPINFOHEADER)),
-            biWidth = w,
-            biHeight = -h,
-            biPlanes = 1,
-            biBitCount = 32,
-            biCompression = 0
-        };
-
-        byte[] pixels = new byte[w * h * 4];
-        IntPtr hdc = GetDC(IntPtr.Zero);
-        try
-        {
-            if (GetDIBits(hdc, hbm, 0, (uint)h, pixels, ref bmi, 0) == 0)
-                return null;
-        }
-        finally
-        {
-            ReleaseDC(IntPtr.Zero, hdc);
-        }
-
-        bool anyAlpha = false;
-        for (int i = 3; i < pixels.Length; i += 4)
-        {
-            if (pixels[i] != 0) { anyAlpha = true; break; }
-        }
-        if (!anyAlpha)
-        {
-            for (int i = 0; i < pixels.Length; i += 4)
-            {
-                if (pixels[i] != 0 || pixels[i + 1] != 0 || pixels[i + 2] != 0)
-                    pixels[i + 3] = 255;
-            }
-        }
-
-        var raw = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
-        BitmapData data = raw.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
-        try
-        {
-            Marshal.Copy(pixels, 0, data.Scan0, pixels.Length);
-        }
-        finally
-        {
-            raw.UnlockBits(data);
-        }
-
-        if (w == targetSize && h == targetSize)
+        if (raw.Width == targetSize && raw.Height == targetSize)
             return raw;
 
         try
@@ -1943,5 +1947,578 @@ sealed partial class Shelf
         path.AddArc(x, y + h - d, d, d, 90f, 90f);
         path.CloseFigure();
         return path;
+    }
+
+    // --- Picture Preview & Thumbnail Decoding (runs strictly off UI thread) ---
+
+    static readonly Guid CLSID_WICImagingFactory = new Guid("cacaf262-9370-4615-a13b-9f5539da4c0a");
+    static readonly Guid GUID_WICPixelFormat32bppPBGRA = new Guid("6fddc324-4e03-4bfe-b185-3d77768dc910");
+
+    [ComImport]
+    [Guid("ec5ec8a9-c395-4314-9c77-54d7a935ff70")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IWICImagingFactory
+    {
+        int CreateDecoderFromFilename([MarshalAs(UnmanagedType.LPWStr)] string wzFilename, IntPtr pguidVendor, uint dwDesiredAccess, uint metadataOptions, out IWICBitmapDecoder ppIDecoder);
+        int CreateDecoderFromStream(IStream pIStream, IntPtr pguidVendor, uint metadataOptions, out IWICBitmapDecoder ppIDecoder);
+        int CreateDecoderFromFileHandle(IntPtr hFile, IntPtr pguidVendor, uint metadataOptions, out IWICBitmapDecoder ppIDecoder);
+        int CreateComponentInfo(ref Guid clsidComponent, out IntPtr ppIInfo);
+        int CreateDecoder(ref Guid guidContainerFormat, IntPtr pguidVendor, out IntPtr ppIDecoder);
+        int CreateEncoder(ref Guid guidContainerFormat, IntPtr pguidVendor, out IntPtr ppIEncoder);
+        int CreatePalette(out IntPtr ppIPalette);
+        int CreateFormatConverter(out IWICFormatConverter ppIFormatConverter);
+        int CreateBitmapScaler(out IWICBitmapScaler ppIBitmapScaler);
+        int CreateBitmapClipper(out IntPtr ppIBitmapClipper);
+        int CreateBitmapFlipRotator(out IntPtr ppIBitmapFlipRotator);
+        int CreateStream(out IntPtr ppIWICStream);
+        int CreateColorContext(out IntPtr ppIWICColorContext);
+        int CreateColorTransformer(out IntPtr ppIWICColorTransformer);
+        int CreateBitmap(uint uiWidth, uint uiHeight, ref Guid pixelFormat, uint option, out IntPtr ppIBitmap);
+        int CreateBitmapFromSource(IWICBitmapSource pIBitmapSource, uint option, out IntPtr ppIBitmap);
+        int CreateBitmapFromSourceRect(IWICBitmapSource pIBitmapSource, uint x, uint y, uint width, uint height, out IntPtr ppIBitmap);
+        int CreateBitmapFromMemory(uint uiWidth, uint uiHeight, ref Guid pixelFormat, uint cbStride, uint cbBufferSize, IntPtr pbBuffer, out IntPtr ppIBitmap);
+        int CreateBitmapFromHBITMAP(IntPtr hBitmap, IntPtr hPalette, uint options, out IntPtr ppIBitmap);
+        int CreateBitmapFromHICON(IntPtr hIcon, out IntPtr ppIBitmap);
+        int CreateComponentEnumerator(uint componentTypes, uint options, out IntPtr ppIEnumUnknown);
+        int CreateFastMetadataEncoderFromDecoder(IWICBitmapDecoder pIDecoder, out IntPtr ppIFastEncoder);
+        int CreateFastMetadataEncoderFromFrameDecode(IWICBitmapFrameDecode pIFrameDecoder, out IntPtr ppIFastEncoder);
+        int CreateQueryWriter(ref Guid guidMetadataFormat, IntPtr pguidVendor, out IntPtr ppIQueryWriter);
+        int CreateQueryWriterFromReader(IWICMetadataQueryReader pIQueryReader, IntPtr pguidVendor, out IntPtr ppIQueryWriter);
+    }
+
+    [ComImport]
+    [Guid("9EDDE9E7-8DEE-47ea-99DF-E6FAF2ED44BF")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IWICBitmapDecoder
+    {
+        int QueryCapability(IStream pIStream, out uint pdwCapability);
+        int Initialize(IStream pIStream, uint cacheOptions);
+        int GetContainerFormat(out Guid pguidContainerFormat);
+        int GetDecoderInfo(out IntPtr ppIDecoderInfo);
+        int CopyPalette(IntPtr pIPalette);
+        int GetMetadataQueryReader(out IWICMetadataQueryReader ppIMetadataQueryReader);
+        int GetPreview(out IWICBitmapSource ppIBitmapSource);
+        int GetColorContext(uint cCount, IntPtr ppIColorContexts, out uint pcActualCount);
+        int GetThumbnail(out IWICBitmapSource ppIThumbnail);
+        int GetFrameCount(out uint pCount);
+        int GetFrame(uint index, out IWICBitmapFrameDecode ppIBitmapFrame);
+    }
+
+    [ComImport]
+    [Guid("00000120-a8f2-4877-ba0a-fd2b6645fb94")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IWICBitmapSource
+    {
+        int GetSize(out uint puiWidth, out uint puiHeight);
+        int GetPixelFormat(out Guid pPixelFormat);
+        int GetResolution(out double pDpiX, out double pDpiY);
+        int CopyPalette(IntPtr pIPalette);
+        int CopyPixels(IntPtr prc, uint cbStride, uint cbBufferSize, IntPtr pbBuffer);
+    }
+
+    [ComImport]
+    [Guid("3B16811B-6A43-4ec9-A813-3D930C13B940")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IWICBitmapFrameDecode : IWICBitmapSource
+    {
+        new int GetSize(out uint puiWidth, out uint puiHeight);
+        new int GetPixelFormat(out Guid pPixelFormat);
+        new int GetResolution(out double pDpiX, out double pDpiY);
+        new int CopyPalette(IntPtr pIPalette);
+        new int CopyPixels(IntPtr prc, uint cbStride, uint cbBufferSize, IntPtr pbBuffer);
+        [PreserveSig] int GetMetadataQueryReader(out IWICMetadataQueryReader ppIMetadataQueryReader);
+        int GetColorContext(uint cCount, IntPtr ppIColorContexts, out uint pcActualCount);
+        int GetThumbnail(out IWICBitmapSource ppIThumbnail);
+    }
+
+    [ComImport]
+    [Guid("00000301-a8f2-4877-ba0a-fd2b6645fb94")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IWICFormatConverter : IWICBitmapSource
+    {
+        new int GetSize(out uint puiWidth, out uint puiHeight);
+        new int GetPixelFormat(out Guid pPixelFormat);
+        new int GetResolution(out double pDpiX, out double pDpiY);
+        new int CopyPalette(IntPtr pIPalette);
+        new int CopyPixels(IntPtr prc, uint cbStride, uint cbBufferSize, IntPtr pbBuffer);
+        int Initialize(IWICBitmapSource pISource, ref Guid dstFormat, uint dither, IntPtr pIPalette, double alphaThresholdPercent, uint paletteTranslate);
+        int CanConvert(ref Guid srcPixelFormat, ref Guid dstPixelFormat, out bool pfCanConvert);
+    }
+
+    [ComImport]
+    [Guid("00000302-a8f2-4877-ba0a-fd2b6645fb94")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IWICBitmapScaler : IWICBitmapSource
+    {
+        new int GetSize(out uint puiWidth, out uint puiHeight);
+        new int GetPixelFormat(out Guid pPixelFormat);
+        new int GetResolution(out double pDpiX, out double pDpiY);
+        new int CopyPalette(IntPtr pIPalette);
+        new int CopyPixels(IntPtr prc, uint cbStride, uint cbBufferSize, IntPtr pbBuffer);
+        int Initialize(IWICBitmapSource pISource, uint uiWidth, uint uiHeight, uint mode);
+    }
+
+    [ComImport]
+    [Guid("30989668-E1C9-4597-B395-458EEDB808DF")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IWICMetadataQueryReader
+    {
+        int GetContainerFormat(out Guid pguidContainerFormat);
+        int GetLocation(uint cchMaxLength, [Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder wzNamespace, out uint pcchActualLength);
+        [PreserveSig] int GetMetadataByName([MarshalAs(UnmanagedType.LPWStr)] string wzName, IntPtr pvarValue);
+        int GetEnumerator(out IntPtr ppIEnumString);
+    }
+
+    [DllImport("ole32.dll")]
+    static extern int PropVariantClear(IntPtr pvar);
+
+    sealed class ManagedReadOnlyIStream : IStream
+    {
+        readonly Stream stream;
+
+        public ManagedReadOnlyIStream(Stream stream)
+        {
+            this.stream = stream;
+        }
+
+        public void Read(byte[] pv, int cb, IntPtr pcbRead)
+        {
+            int read = stream.Read(pv, 0, cb);
+            if (pcbRead != IntPtr.Zero) Marshal.WriteInt32(pcbRead, read);
+        }
+
+        public void Write(byte[] pv, int cb, IntPtr pcbWritten)
+        {
+            throw new NotSupportedException();
+        }
+
+        public void Seek(long dlibMove, int dwOrigin, IntPtr plibNewPosition)
+        {
+            long pos = stream.Seek(dlibMove, (SeekOrigin)dwOrigin);
+            if (plibNewPosition != IntPtr.Zero) Marshal.WriteInt64(plibNewPosition, pos);
+        }
+
+        public void SetSize(long libNewSize) { throw new NotSupportedException(); }
+        public void CopyTo(IStream pstm, long cb, IntPtr pcbRead, IntPtr pcbWritten) { throw new NotSupportedException(); }
+        public void Commit(int grfCommitFlags) { }
+        public void Revert() { }
+        public void LockRegion(long libOffset, long cb, int dwLockType) { }
+        public void UnlockRegion(long libOffset, long cb, int dwLockType) { }
+
+        public void Stat(out System.Runtime.InteropServices.ComTypes.STATSTG pstatstg, int grfStatFlag)
+        {
+            pstatstg = new System.Runtime.InteropServices.ComTypes.STATSTG();
+            pstatstg.type = 2; // STGTY_STREAM
+            pstatstg.cbSize = stream.Length;
+        }
+
+        public void Clone(out IStream ppstm) { throw new NotSupportedException(); }
+    }
+
+    /// <summary>
+    /// Decodes a local picture file into a detached 32bpp premultiplied ARGB bitmap scaled to fit
+    /// within <paramref name="maxSide"/> while preserving aspect ratio, EXIF orientation, and alpha.
+    /// Caller owns the returned Bitmap; returns null for missing, network, corrupt, or oversized inputs.
+    /// </summary>
+    internal static Bitmap LoadPicturePreview(string path, int maxSide)
+    {
+        return LoadPicturePreviewFit(path, maxSide, maxSide);
+    }
+
+    static Bitmap LoadCardPictureThumbnailOffUiThread(string fullPath, string ext)
+    {
+        if (string.IsNullOrEmpty(fullPath) || IsNetworkPath(fullPath))
+            return null;
+
+        Bitmap fitted = LoadPicturePreviewFit(fullPath, CardThumbMaxWidth, CardThumbMaxHeight);
+        if (fitted != null)
+        {
+            try
+            {
+                return RoundCardThumbnail(fitted);
+            }
+            catch
+            {
+                fitted.Dispose();
+                return null;
+            }
+        }
+
+        // Corrupt, oversized, or unsupported file: fall back cleanly to non-locking shell file icon.
+        if (!File.Exists(fullPath))
+            return null;
+        return ExtractAttributeShellIcon("file." + (string.IsNullOrEmpty(ext) ? "PNG" : ext));
+    }
+
+    static Bitmap RoundCardThumbnail(Bitmap src)
+    {
+        if (src == null) return null;
+        if (Math.Min(src.Width, src.Height) < 8)
+            return src;
+
+        var rounded = new Bitmap(src.Width, src.Height, PixelFormat.Format32bppPArgb);
+        try
+        {
+            rounded.SetResolution(src.HorizontalResolution, src.VerticalResolution);
+            using (var g = Graphics.FromImage(rounded))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.Default;
+                g.Clear(Color.Transparent);
+
+                float radius = Math.Min(CardThumbCornerRadius, Math.Min(src.Width, src.Height) * 0.18f);
+                using (var path = MakeRoundedRect(new RectangleF(0f, 0f, src.Width, src.Height), radius))
+                using (var brush = new TextureBrush(src, WrapMode.Clamp))
+                {
+                    g.FillPath(brush, path);
+                }
+            }
+            src.Dispose();
+            return rounded;
+        }
+        catch
+        {
+            rounded.Dispose();
+            throw;
+        }
+    }
+
+    static Bitmap LoadPicturePreviewFit(string path, int maxWidth, int maxHeight)
+    {
+        if (string.IsNullOrEmpty(path) || maxWidth <= 0 || maxHeight <= 0)
+            return null;
+
+        int boundW = Math.Min(maxWidth, MaxPreviewSide);
+        int boundH = Math.Min(maxHeight, MaxPreviewSide);
+
+        string fullPath;
+        try
+        {
+            if (IsNetworkPath(path)) return null;
+            fullPath = Path.GetFullPath(path);
+            if (IsNetworkPath(fullPath)) return null;
+            var info = new FileInfo(fullPath);
+            if (!info.Exists || info.Length <= 0 || info.Length > MaxPictureFileBytes)
+                return null;
+        }
+        catch
+        {
+            return null;
+        }
+
+        const int WINCODEC_ERR_COMPONENTNOTFOUND = unchecked((int)0x88982F50);
+        try
+        {
+            return LoadPicturePreviewWic(fullPath, boundW, boundH);
+        }
+        catch (COMException ex)
+        {
+            if (ex.ErrorCode == WINCODEC_ERR_COMPONENTNOTFOUND)
+                return ExtractShellThumbnailFit(fullPath, boundW, boundH);
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    static Bitmap LoadPicturePreviewWic(string fullPath, int maxWidth, int maxHeight)
+    {
+        IWICImagingFactory factory = null;
+        IWICBitmapDecoder decoder = null;
+        IWICBitmapFrameDecode frame = null;
+        IWICFormatConverter converter = null;
+        IWICBitmapScaler scaler = null;
+
+        try
+        {
+            using (var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                Type wicType = Type.GetTypeFromCLSID(CLSID_WICImagingFactory);
+                if (wicType == null) return null;
+                factory = (IWICImagingFactory)Activator.CreateInstance(wicType);
+                factory.CreateDecoderFromStream(new ManagedReadOnlyIStream(fs), IntPtr.Zero, 0, out decoder);
+
+                uint frameCount;
+                decoder.GetFrameCount(out frameCount);
+                if (frameCount == 0) return null;
+
+                decoder.GetFrame(0, out frame);
+                uint srcW, srcH;
+                frame.GetSize(out srcW, out srcH);
+                if (srcW == 0 || srcH == 0 ||
+                    srcW > MaxPictureSourceSide || srcH > MaxPictureSourceSide ||
+                    (ulong)srcW * (ulong)srcH > MaxPictureSourcePixels)
+                    return null;
+
+                int orientation = ReadExifOrientation(frame);
+                bool swapsAxes = orientation >= 5 && orientation <= 8;
+                uint visW = swapsAxes ? srcH : srcW;
+                uint visH = swapsAxes ? srcW : srcH;
+
+                double scale = 1.0;
+                if (visW > (uint)maxWidth || visH > (uint)maxHeight)
+                    scale = Math.Min((double)maxWidth / visW, (double)maxHeight / visH);
+
+                uint dstW = Math.Max(1u, (uint)Math.Round(srcW * scale));
+                uint dstH = Math.Max(1u, (uint)Math.Round(srcH * scale));
+                if (swapsAxes)
+                {
+                    if (dstH > (uint)maxWidth) dstH = (uint)maxWidth;
+                    if (dstW > (uint)maxHeight) dstW = (uint)maxHeight;
+                }
+                else
+                {
+                    if (dstW > (uint)maxWidth) dstW = (uint)maxWidth;
+                    if (dstH > (uint)maxHeight) dstH = (uint)maxHeight;
+                }
+
+                factory.CreateFormatConverter(out converter);
+                Guid targetFmt = GUID_WICPixelFormat32bppPBGRA;
+                converter.Initialize(frame, ref targetFmt, 0, IntPtr.Zero, 0.0, 0);
+
+                IWICBitmapSource pixelSource = converter;
+                if (dstW != srcW || dstH != srcH)
+                {
+                    factory.CreateBitmapScaler(out scaler);
+                    // WICBitmapInterpolationModeFant (3) provides high-quality area-averaged downscaling on Win7+.
+                    scaler.Initialize(converter, dstW, dstH, 3);
+                    pixelSource = scaler;
+                }
+
+                var bmp = new Bitmap((int)dstW, (int)dstH, PixelFormat.Format32bppPArgb);
+                try
+                {
+                    BitmapData data = bmp.LockBits(
+                        new Rectangle(0, 0, (int)dstW, (int)dstH),
+                        ImageLockMode.WriteOnly,
+                        PixelFormat.Format32bppPArgb);
+                    try
+                    {
+                        if (data.Stride > 0)
+                        {
+                            pixelSource.CopyPixels(
+                                IntPtr.Zero,
+                                (uint)data.Stride,
+                                (uint)(data.Stride * (int)dstH),
+                                data.Scan0);
+                        }
+                        else
+                        {
+                            int rowBytes = (int)dstW * 4;
+                            byte[] buffer = new byte[rowBytes * (int)dstH];
+                            GCHandle pin = GCHandle.Alloc(buffer, GCHandleType.Pinned);
+                            try
+                            {
+                                pixelSource.CopyPixels(
+                                    IntPtr.Zero,
+                                    (uint)rowBytes,
+                                    (uint)buffer.Length,
+                                    pin.AddrOfPinnedObject());
+                            }
+                            finally
+                            {
+                                pin.Free();
+                            }
+                            for (int y = 0; y < (int)dstH; y++)
+                                Marshal.Copy(buffer, y * rowBytes, IntPtr.Add(data.Scan0, y * data.Stride), rowBytes);
+                        }
+                    }
+                    finally
+                    {
+                        bmp.UnlockBits(data);
+                    }
+
+                    RotateFlipType rf = ExifToRotateFlip(orientation);
+                    if (rf != RotateFlipType.RotateNoneFlipNone)
+                        bmp.RotateFlip(rf);
+
+                    return bmp;
+                }
+                catch
+                {
+                    bmp.Dispose();
+                    throw;
+                }
+            }
+        }
+        finally
+        {
+            if (scaler != null) Marshal.ReleaseComObject(scaler);
+            if (converter != null) Marshal.ReleaseComObject(converter);
+            if (frame != null) Marshal.ReleaseComObject(frame);
+            if (decoder != null) Marshal.ReleaseComObject(decoder);
+            if (factory != null) Marshal.ReleaseComObject(factory);
+        }
+    }
+
+    static int ReadExifOrientation(IWICBitmapFrameDecode frame)
+    {
+        IWICMetadataQueryReader reader = null;
+        IntPtr pvar = IntPtr.Zero;
+        try
+        {
+            if (frame.GetMetadataQueryReader(out reader) != 0 || reader == null)
+                return 1;
+
+            pvar = Marshal.AllocCoTaskMem(32);
+            string[] queries = new string[]
+            {
+                "/app1/ifd/{ushort=274}",
+                "/ifd/{ushort=274}",
+                "/eXIf/{ushort=274}",
+                "System.Photo.Orientation"
+            };
+            for (int i = 0; i < queries.Length; i++)
+            {
+                for (int b = 0; b < 32; b++) Marshal.WriteByte(pvar, b, 0);
+                int hr = reader.GetMetadataByName(queries[i], pvar);
+                if (hr == 0)
+                {
+                    short vt = Marshal.ReadInt16(pvar, 0);
+                    int val = 1;
+                    if (vt == 18 || vt == 2)
+                        val = (ushort)Marshal.ReadInt16(pvar, 8);
+                    else if (vt == 19 || vt == 3)
+                        val = Marshal.ReadInt32(pvar, 8);
+                    PropVariantClear(pvar);
+                    if (val >= 1 && val <= 8) return val;
+                }
+                else
+                {
+                    PropVariantClear(pvar);
+                }
+            }
+            return 1;
+        }
+        catch
+        {
+            return 1;
+        }
+        finally
+        {
+            if (pvar != IntPtr.Zero) Marshal.FreeCoTaskMem(pvar);
+            if (reader != null) Marshal.ReleaseComObject(reader);
+        }
+    }
+
+    static RotateFlipType ExifToRotateFlip(int orientation)
+    {
+        switch (orientation)
+        {
+            case 2: return RotateFlipType.RotateNoneFlipX;
+            case 3: return RotateFlipType.Rotate180FlipNone;
+            case 4: return RotateFlipType.RotateNoneFlipY;
+            case 5: return RotateFlipType.Rotate90FlipX;
+            case 6: return RotateFlipType.Rotate90FlipNone;
+            case 7: return RotateFlipType.Rotate270FlipX;
+            case 8: return RotateFlipType.Rotate270FlipNone;
+            default: return RotateFlipType.RotateNoneFlipNone;
+        }
+    }
+
+    static Bitmap ExtractShellThumbnailFit(string fullPath, int maxWidth, int maxHeight)
+    {
+        IShellItemImageFactory factory = null;
+        IntPtr hbm = IntPtr.Zero;
+        try
+        {
+            int hr = SHCreateItemFromParsingName(fullPath, IntPtr.Zero, IID_IShellItemImageFactory, out factory);
+            if (hr != 0 || factory == null) return null;
+
+            int reqSide = Math.Max(maxWidth, maxHeight);
+            // SIIGBF_THUMBNAILONLY (0x08) | SIIGBF_BIGGERSIZEOK (0x01)
+            hr = factory.GetImage(new SHELL_SIZE { cx = reqSide, cy = reqSide }, 0x09, out hbm);
+            if (hr != 0 || hbm == IntPtr.Zero) return null;
+
+            using (Bitmap raw = ReadHBitmapAs32bpp(hbm))
+            {
+                if (raw == null || raw.Width <= 0 || raw.Height <= 0) return null;
+                double scale = Math.Min(1.0, Math.Min((double)maxWidth / raw.Width, (double)maxHeight / raw.Height));
+                int dstW = Math.Max(1, (int)Math.Round(raw.Width * scale));
+                int dstH = Math.Max(1, (int)Math.Round(raw.Height * scale));
+                if (dstW == raw.Width && dstH == raw.Height)
+                    return new Bitmap(raw);
+
+                var dst = new Bitmap(dstW, dstH, PixelFormat.Format32bppPArgb);
+                using (var g = Graphics.FromImage(dst))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.Clear(Color.Transparent);
+                    g.DrawImage(raw, new Rectangle(0, 0, dstW, dstH));
+                }
+                return dst;
+            }
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            if (hbm != IntPtr.Zero) DeleteObject(hbm);
+            if (factory != null) Marshal.ReleaseComObject(factory);
+        }
+    }
+
+    static Bitmap ReadHBitmapAs32bpp(IntPtr hbm)
+    {
+        GDI_BITMAP bm;
+        if (GetObject(hbm, Marshal.SizeOf(typeof(GDI_BITMAP)), out bm) == 0 ||
+            bm.bmWidth <= 0 || bm.bmHeight <= 0)
+            return null;
+
+        int w = bm.bmWidth;
+        int h = bm.bmHeight;
+        var bmi = new GDI_BITMAPINFOHEADER
+        {
+            biSize = Marshal.SizeOf(typeof(GDI_BITMAPINFOHEADER)),
+            biWidth = w,
+            biHeight = -h,
+            biPlanes = 1,
+            biBitCount = 32,
+            biCompression = 0
+        };
+
+        byte[] pixels = new byte[w * h * 4];
+        IntPtr hdc = GetDC(IntPtr.Zero);
+        try
+        {
+            if (GetDIBits(hdc, hbm, 0, (uint)h, pixels, ref bmi, 0) == 0)
+                return null;
+        }
+        finally
+        {
+            ReleaseDC(IntPtr.Zero, hdc);
+        }
+
+        bool anyAlpha = false;
+        for (int i = 3; i < pixels.Length; i += 4)
+        {
+            if (pixels[i] != 0) { anyAlpha = true; break; }
+        }
+        if (!anyAlpha)
+        {
+            for (int i = 0; i < pixels.Length; i += 4)
+            {
+                if (pixels[i] != 0 || pixels[i + 1] != 0 || pixels[i + 2] != 0)
+                    pixels[i + 3] = 255;
+            }
+        }
+
+        var raw = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+        BitmapData data = raw.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+        try
+        {
+            Marshal.Copy(pixels, 0, data.Scan0, pixels.Length);
+        }
+        finally
+        {
+            raw.UnlockBits(data);
+        }
+        return raw;
     }
 }

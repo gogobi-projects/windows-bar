@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
+using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Text;
@@ -19,6 +21,10 @@ class DropTest
     const int DV_E_LINDEX = unchecked((int)0x80040068);
     const int DV_E_TYMED = unchecked((int)0x80040069);
     const int DV_E_DVASPECT = unchecked((int)0x8004006B);
+
+    const short CF_TEXT = 1;
+    const short CF_UNICODETEXT = 13;
+    const short CF_HDROP = 15;
 
     const uint DROPEFFECT_NONE = 0u;
     const uint DROPEFFECT_COPY = 1u;
@@ -52,6 +58,9 @@ class DropTest
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     static extern uint DragQueryFile(IntPtr hDrop, uint iFile, StringBuilder lpszFile, int cch);
 
+    [DllImport("user32.dll")]
+    static extern uint GetClipboardSequenceNumber();
+
     static void Assert(bool condition, string message)
     {
         if (!condition)
@@ -61,6 +70,17 @@ class DropTest
     static FORMATETC MakeFormat(string formatName)
     {
         return MakeFormat(formatName, TYMED.TYMED_HGLOBAL, DVASPECT.DVASPECT_CONTENT, -1);
+    }
+
+    static FORMATETC MakeFormat(short cfFormat)
+    {
+        FORMATETC fmt = new FORMATETC();
+        fmt.cfFormat = cfFormat;
+        fmt.ptd = IntPtr.Zero;
+        fmt.dwAspect = DVASPECT.DVASPECT_CONTENT;
+        fmt.lindex = -1;
+        fmt.tymed = TYMED.TYMED_HGLOBAL;
+        return fmt;
     }
 
     static FORMATETC MakeFormat(string formatName, TYMED tymed, DVASPECT aspect, int lindex)
@@ -108,6 +128,159 @@ class DropTest
         }
     }
 
+    static List<short> ReadNativeFormats(DataObject data)
+    {
+        IntPtr comPtr = Marshal.GetComInterfaceForObject(data, typeof(ComIDataObject));
+        try
+        {
+            ComIDataObject com = (ComIDataObject)Marshal.GetObjectForIUnknown(comPtr);
+            IEnumFORMATETC enumFmt = com.EnumFormatEtc(DATADIR.DATADIR_GET);
+            FORMATETC[] arr = new FORMATETC[1];
+            int[] fetched = new int[1];
+            List<short> cfList = new List<short>();
+            while (enumFmt.Next(1, arr, fetched) == S_OK && fetched[0] == 1)
+                cfList.Add(arr[0].cfFormat);
+            return cfList;
+        }
+        finally
+        {
+            Marshal.Release(comPtr);
+        }
+    }
+
+    static string ReadNativeUnicodeText(ComIDataObject com)
+    {
+        FORMATETC fmt = MakeFormat(CF_UNICODETEXT);
+        Assert(com.QueryGetData(ref fmt) == S_OK, "COM QueryGetData(CF_UNICODETEXT) == S_OK");
+        STGMEDIUM med;
+        com.GetData(ref fmt, out med);
+        try
+        {
+            Assert(med.tymed == TYMED.TYMED_HGLOBAL && med.unionmember != IntPtr.Zero, "CF_UNICODETEXT medium");
+            IntPtr ptr = GlobalLock(med.unionmember);
+            Assert(ptr != IntPtr.Zero, "GlobalLock CF_UNICODETEXT");
+            try
+            {
+                return Marshal.PtrToStringUni(ptr);
+            }
+            finally
+            {
+                GlobalUnlock(med.unionmember);
+            }
+        }
+        finally
+        {
+            ReleaseStgMedium(ref med);
+        }
+    }
+
+    static string ReadNativeAnsiText(ComIDataObject com)
+    {
+        FORMATETC fmt = MakeFormat(CF_TEXT);
+        Assert(com.QueryGetData(ref fmt) == S_OK, "COM QueryGetData(CF_TEXT) == S_OK");
+        STGMEDIUM med;
+        com.GetData(ref fmt, out med);
+        try
+        {
+            Assert(med.tymed == TYMED.TYMED_HGLOBAL && med.unionmember != IntPtr.Zero, "CF_TEXT medium");
+            IntPtr ptr = GlobalLock(med.unionmember);
+            Assert(ptr != IntPtr.Zero, "GlobalLock CF_TEXT");
+            try
+            {
+                return Marshal.PtrToStringAnsi(ptr);
+            }
+            finally
+            {
+                GlobalUnlock(med.unionmember);
+            }
+        }
+        finally
+        {
+            ReleaseStgMedium(ref med);
+        }
+    }
+
+    static string ReadNativeHdropSinglePath(ComIDataObject com)
+    {
+        FORMATETC fmt = MakeFormat(CF_HDROP);
+        Assert(com.QueryGetData(ref fmt) == S_OK, "COM QueryGetData(CF_HDROP) == S_OK");
+        STGMEDIUM med;
+        com.GetData(ref fmt, out med);
+        try
+        {
+            Assert(med.tymed == TYMED.TYMED_HGLOBAL && med.unionmember != IntPtr.Zero, "COM GetData CF_HDROP medium");
+            uint count = DragQueryFile(med.unionmember, 0xFFFFFFFFu, null, 0);
+            Assert(count == 1u, "DragQueryFile count == 1");
+            StringBuilder sb = new StringBuilder(512);
+            uint len = DragQueryFile(med.unionmember, 0u, sb, sb.Capacity);
+            Assert(len > 0, "DragQueryFile returned path");
+            return sb.ToString();
+        }
+        finally
+        {
+            ReleaseStgMedium(ref med);
+        }
+    }
+
+    static void AssertFileDropOnly(ConfirmedDropData data, string expectedPath, string label)
+    {
+        Assert(data.GetDataPresent(DataFormats.FileDrop), label + ": GetDataPresent(FileDrop)");
+        string[] paths = data.GetData(DataFormats.FileDrop) as string[];
+        Assert(paths != null && paths.Length == 1 && paths[0] == expectedPath, label + ": FileDrop path");
+        Assert(!data.ContainsText(), label + ": ContainsText must be false");
+        Assert(!data.GetDataPresent(DataFormats.UnicodeText), label + ": GetDataPresent(UnicodeText) must be false");
+        Assert(!data.GetDataPresent(DataFormats.Text), label + ": GetDataPresent(Text) must be false");
+
+        string[] managed = data.GetFormats(false);
+        Assert(managed.Length > 0 && managed[0] == DataFormats.FileDrop, label + ": managed FileDrop first");
+
+        List<short> cfs = ReadNativeFormats(data);
+        Assert(cfs.Count > 0 && cfs[0] == CF_HDROP, label + ": native CF_HDROP first");
+        Assert(!cfs.Contains(CF_UNICODETEXT), label + ": native must not expose CF_UNICODETEXT");
+        Assert(!cfs.Contains(CF_TEXT), label + ": native must not expose CF_TEXT");
+
+        ComIDataObject com = (ComIDataObject)data;
+        Assert(ReadNativeHdropSinglePath(com) == expectedPath, label + ": native CF_HDROP path");
+        FORMATETC uFmt = MakeFormat(CF_UNICODETEXT);
+        Assert(com.QueryGetData(ref uFmt) != S_OK, label + ": QueryGetData(CF_UNICODETEXT) rejected");
+        FORMATETC tFmt = MakeFormat(CF_TEXT);
+        Assert(com.QueryGetData(ref tFmt) != S_OK, label + ": QueryGetData(CF_TEXT) rejected");
+    }
+
+    static void AssertTxtFileAndTextFormats(ConfirmedDropData data, string expectedPath, string expectedText, string label)
+    {
+        Assert(data.GetDataPresent(DataFormats.FileDrop), label + ": GetDataPresent(FileDrop)");
+        string[] paths = data.GetData(DataFormats.FileDrop) as string[];
+        Assert(paths != null && paths.Length == 1 && paths[0] == expectedPath, label + ": FileDrop path");
+        Assert(data.ContainsFileDropList(), label + ": ContainsFileDropList");
+
+        Assert(data.ContainsText(), label + ": ContainsText");
+        Assert(data.ContainsText(TextDataFormat.UnicodeText), label + ": ContainsText(UnicodeText)");
+        Assert(data.ContainsText(TextDataFormat.Text), label + ": ContainsText(Text)");
+        Assert(data.GetText() == expectedText, label + ": GetText");
+        Assert(data.GetDataPresent(DataFormats.UnicodeText), label + ": GetDataPresent(UnicodeText)");
+        Assert(data.GetDataPresent(DataFormats.Text), label + ": GetDataPresent(Text)");
+        Assert((data.GetData(DataFormats.UnicodeText) as string) == expectedText, label + ": GetData(UnicodeText)");
+        Assert((data.GetData(DataFormats.Text) as string) == expectedText, label + ": GetData(Text)");
+
+        string[] managedFalse = data.GetFormats(false);
+        string[] managedTrue = data.GetFormats(true);
+        string[] managedDefault = data.GetFormats();
+        Assert(managedFalse.Length >= 3 && managedFalse[0] == DataFormats.FileDrop, label + ": GetFormats(false) FileDrop first");
+        Assert(managedTrue.Length >= 3 && managedTrue[0] == DataFormats.FileDrop, label + ": GetFormats(true) FileDrop first");
+        Assert(managedDefault.Length >= 3 && managedDefault[0] == DataFormats.FileDrop, label + ": GetFormats() FileDrop first");
+
+        List<short> cfs = ReadNativeFormats(data);
+        Assert(cfs.Count >= 3 && cfs[0] == CF_HDROP, label + ": native CF_HDROP must be first");
+        Assert(cfs.Contains(CF_UNICODETEXT), label + ": native CF_UNICODETEXT present");
+        Assert(cfs.Contains(CF_TEXT), label + ": native CF_TEXT present");
+
+        ComIDataObject com = (ComIDataObject)data;
+        Assert(ReadNativeHdropSinglePath(com) == expectedPath, label + ": native CF_HDROP path");
+        Assert(ReadNativeUnicodeText(com) == expectedText, label + ": native CF_UNICODETEXT value");
+        Assert(ReadNativeAnsiText(com) != null, label + ": native CF_TEXT value");
+    }
+
     static void TestConstructorValidation()
     {
         bool threwNull = false;
@@ -135,37 +308,173 @@ class DropTest
         StringCollection dropList = data.GetFileDropList();
         Assert(dropList != null && dropList.Count == 1 && dropList[0] == samplePath, "GetFileDropList value");
 
-        ComIDataObject com = (ComIDataObject)data;
-        FORMATETC hdropFmt = new FORMATETC();
-        hdropFmt.cfFormat = 15; // CF_HDROP
-        hdropFmt.dwAspect = DVASPECT.DVASPECT_CONTENT;
-        hdropFmt.lindex = -1;
-        hdropFmt.tymed = TYMED.TYMED_HGLOBAL;
-        Assert(com.QueryGetData(ref hdropFmt) == S_OK, "COM QueryGetData(CF_HDROP)");
+        // Missing file on disk falls back to FileDrop-only
+        AssertFileDropOnly(data, samplePath, "non-existent txt");
+    }
 
-        IEnumFORMATETC enumFmt = com.EnumFormatEtc(DATADIR.DATADIR_GET);
-        FORMATETC[] arr = new FORMATETC[1];
-        int[] fetched = new int[1];
-        List<short> cfList = new List<short>();
-        while (enumFmt.Next(1, arr, fetched) == S_OK && fetched[0] == 1)
-            cfList.Add(arr[0].cfFormat);
-        Assert(cfList.Contains(15), "COM EnumFormatEtc contains CF_HDROP");
+    static void TestTxtFormatsAndBoms(string root)
+    {
+        string multilineUnicode = "First line \u00E9\u00E0\u00FC\r\nSecond line \u4E16\u754C \u041F\u0440\u0438\u0432\u0435\u0442\nThird line\t\uD83D\uDE80";
 
-        STGMEDIUM med;
-        com.GetData(ref hdropFmt, out med);
-        try
+        // 1. UTF-8 without BOM
+        string utf8Path = Path.Combine(root, "utf8-nobom.txt");
+        File.WriteAllText(utf8Path, multilineUnicode, new UTF8Encoding(false));
+        ConfirmedDropData utf8Data = new ConfirmedDropData(utf8Path);
+        AssertTxtFileAndTextFormats(utf8Data, utf8Path, multilineUnicode, "UTF-8 no BOM");
+
+        // COM receipt still works alongside text formats
+        FORMATETC receiptFmt = MakeFormat("Logical Performed DropEffect");
+        STGMEDIUM receiptMed = new STGMEDIUM();
+        receiptMed.tymed = TYMED.TYMED_HGLOBAL;
+        receiptMed.unionmember = AllocMoveableDword(DROPEFFECT_COPY);
+        Assert(CallNativeComSetData(utf8Data, ref receiptFmt, ref receiptMed, true) == S_OK, "txt receipt HR == S_OK");
+        Assert(utf8Data.CopyConfirmed, "txt receipt confirms COPY");
+
+        // 2. UTF-8 with BOM
+        string utf8BomPath = Path.Combine(root, "utf8-bom.TXT");
+        File.WriteAllText(utf8BomPath, multilineUnicode, new UTF8Encoding(true));
+        AssertTxtFileAndTextFormats(new ConfirmedDropData(utf8BomPath), utf8BomPath, multilineUnicode, "UTF-8 BOM");
+
+        // 3. UTF-16 LE with BOM
+        string utf16LePath = Path.Combine(root, "utf16-le.txt");
+        File.WriteAllText(utf16LePath, multilineUnicode, new UnicodeEncoding(false, true));
+        AssertTxtFileAndTextFormats(new ConfirmedDropData(utf16LePath), utf16LePath, multilineUnicode, "UTF-16 LE BOM");
+
+        // 4. UTF-16 BE with BOM
+        string utf16BePath = Path.Combine(root, "utf16-be.txt");
+        File.WriteAllText(utf16BePath, multilineUnicode, new UnicodeEncoding(true, true));
+        AssertTxtFileAndTextFormats(new ConfirmedDropData(utf16BePath), utf16BePath, multilineUnicode, "UTF-16 BE BOM");
+
+        // 5. UTF-32 LE with BOM
+        string utf32LePath = Path.Combine(root, "utf32-le.txt");
+        File.WriteAllText(utf32LePath, multilineUnicode, new UTF32Encoding(false, true));
+        AssertTxtFileAndTextFormats(new ConfirmedDropData(utf32LePath), utf32LePath, multilineUnicode, "UTF-32 LE BOM");
+
+        // 6. UTF-32 BE with BOM
+        string utf32BePath = Path.Combine(root, "utf32-be.txt");
+        File.WriteAllText(utf32BePath, multilineUnicode, new UTF32Encoding(true, true));
+        AssertTxtFileAndTextFormats(new ConfirmedDropData(utf32BePath), utf32BePath, multilineUnicode, "UTF-32 BE BOM");
+
+        // 7. Empty 0-byte .txt file
+        string emptyPath = Path.Combine(root, "empty.txt");
+        File.WriteAllBytes(emptyPath, new byte[0]);
+        AssertTxtFileAndTextFormats(new ConfirmedDropData(emptyPath), emptyPath, string.Empty, "empty txt");
+    }
+
+    static void TestNonTxtAndFallbackCases(string root)
+    {
+        // 1. Non-.txt files with plain text content must remain FileDrop-only
+        string[] nonTxtNames = new[] { "note.md", "data.csv", "app.log", "photo.png", "double.txt.bak", "noext" };
+        for (int i = 0; i < nonTxtNames.Length; i++)
         {
-            Assert(med.tymed == TYMED.TYMED_HGLOBAL && med.unionmember != IntPtr.Zero, "COM GetData CF_HDROP medium");
-            uint count = DragQueryFile(med.unionmember, 0xFFFFFFFFu, null, 0);
-            Assert(count == 1u, "DragQueryFile count == 1");
-            StringBuilder sb = new StringBuilder(512);
-            uint len = DragQueryFile(med.unionmember, 0u, sb, sb.Capacity);
-            Assert(len > 0 && sb.ToString() == samplePath, "DragQueryFile returns path");
+            string p = Path.Combine(root, nonTxtNames[i]);
+            File.WriteAllText(p, "plain text inside " + nonTxtNames[i], new UTF8Encoding(false));
+            AssertFileDropOnly(new ConfirmedDropData(p), p, "non-txt " + nonTxtNames[i]);
+            Assert(ConfirmedDropData.CreateTextOnly(p) == null, "CreateTextOnly rejects non-txt " + nonTxtNames[i]);
         }
-        finally
+
+        // 2. Directory ending in .txt must remain FileDrop-only
+        string dirTxt = Path.Combine(root, "folder.txt");
+        Directory.CreateDirectory(dirTxt);
+        AssertFileDropOnly(new ConfirmedDropData(dirTxt), dirTxt, "directory .txt");
+        Assert(ConfirmedDropData.CreateTextOnly(dirTxt) == null, "CreateTextOnly rejects directory .txt");
+
+        // 3. Binary .txt files (NUL bytes, PNG header bytes, invalid UTF-8, truncated UTF-16 BOM)
+        string nulBin = Path.Combine(root, "nul.txt");
+        File.WriteAllBytes(nulBin, new byte[] { 0x61, 0x62, 0x00, 0x63 });
+        AssertFileDropOnly(new ConfirmedDropData(nulBin), nulBin, "NUL binary .txt");
+        Assert(ConfirmedDropData.CreateTextOnly(nulBin) == null, "CreateTextOnly rejects NUL binary .txt");
+
+        string pngBin = Path.Combine(root, "fake-png.txt");
+        File.WriteAllBytes(pngBin, new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A });
+        AssertFileDropOnly(new ConfirmedDropData(pngBin), pngBin, "PNG control-byte .txt");
+        Assert(ConfirmedDropData.CreateTextOnly(pngBin) == null, "CreateTextOnly rejects PNG control-byte .txt");
+
+        string badUtf8 = Path.Combine(root, "bad-utf8.txt");
+        File.WriteAllBytes(badUtf8, new byte[] { 0xC3, 0x28, 0x80, 0xFF });
+        AssertFileDropOnly(new ConfirmedDropData(badUtf8), badUtf8, "invalid UTF-8 .txt");
+        Assert(ConfirmedDropData.CreateTextOnly(badUtf8) == null, "CreateTextOnly rejects invalid UTF-8 .txt");
+
+        string badUtf16 = Path.Combine(root, "bad-utf16.txt");
+        File.WriteAllBytes(badUtf16, new byte[] { 0xFF, 0xFE, 0x41 });
+        AssertFileDropOnly(new ConfirmedDropData(badUtf16), badUtf16, "truncated UTF-16 .txt");
+        Assert(ConfirmedDropData.CreateTextOnly(badUtf16) == null, "CreateTextOnly rejects truncated UTF-16 .txt");
+
+        // 4. Unreadable / exclusively locked .txt falls back without throwing or blocking
+        string lockedPath = Path.Combine(root, "locked.txt");
+        File.WriteAllText(lockedPath, "locked content", new UTF8Encoding(false));
+        using (FileStream locker = new FileStream(lockedPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         {
-            ReleaseStgMedium(ref med);
+            AssertFileDropOnly(new ConfirmedDropData(lockedPath), lockedPath, "exclusively locked .txt");
+            Assert(ConfirmedDropData.CreateTextOnly(lockedPath) == null, "CreateTextOnly rejects locked .txt");
         }
+
+        // 5. Oversized .txt falls back rapidly without reading unbounded bytes
+        string oversizedPath = Path.Combine(root, "oversized.txt");
+        using (FileStream fs = new FileStream(oversizedPath, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            byte[] chunk = new byte[4096];
+            for (int i = 0; i < chunk.Length; i++)
+                chunk[i] = (byte)'a';
+            int remaining = ConfirmedDropData.MaxTextBytes + 1;
+            while (remaining > 0)
+            {
+                int write = Math.Min(chunk.Length, remaining);
+                fs.Write(chunk, 0, write);
+                remaining -= write;
+            }
+        }
+        Stopwatch sw = Stopwatch.StartNew();
+        ConfirmedDropData oversizedData = new ConfirmedDropData(oversizedPath);
+        DataObject oversizedTextOnly = ConfirmedDropData.CreateTextOnly(oversizedPath);
+        sw.Stop();
+        Assert(sw.ElapsedMilliseconds < 500, "oversized check stays fast (" + sw.ElapsedMilliseconds + "ms)");
+        AssertFileDropOnly(oversizedData, oversizedPath, "oversized .txt");
+        Assert(oversizedTextOnly == null, "CreateTextOnly rejects oversized .txt");
+    }
+
+    static void TestCreateTextOnly(string root)
+    {
+        Assert(ConfirmedDropData.CreateTextOnly(null) == null, "CreateTextOnly(null) -> null");
+        Assert(ConfirmedDropData.CreateTextOnly("   ") == null, "CreateTextOnly(whitespace) -> null");
+        Assert(ConfirmedDropData.CreateTextOnly(Path.Combine(root, "missing.txt")) == null, "CreateTextOnly(missing) -> null");
+
+        string sample = "Line 1 \u00E9\r\nLine 2 \u65E5\u672C\u8A9E \uD83D\uDE80";
+        string path = Path.Combine(root, "text-only.txt");
+        File.WriteAllText(path, sample, new UTF8Encoding(true));
+
+        DataObject textOnly = ConfirmedDropData.CreateTextOnly(path);
+        Assert(textOnly != null, "CreateTextOnly returns DataObject for valid .txt");
+
+        // Must expose NO FileDrop / CF_HDROP
+        Assert(!textOnly.GetDataPresent(DataFormats.FileDrop), "CreateTextOnly exposes no FileDrop");
+        Assert(!textOnly.ContainsFileDropList(), "CreateTextOnly ContainsFileDropList is false");
+        string[] allManaged = textOnly.GetFormats(true);
+        for (int i = 0; i < allManaged.Length; i++)
+        {
+            Assert(allManaged[i] != DataFormats.FileDrop && allManaged[i] != "FileNameW" && allManaged[i] != "FileName",
+                "CreateTextOnly managed formats must not include " + allManaged[i]);
+        }
+
+        // Managed UnicodeText & Text
+        Assert(textOnly.ContainsText(), "CreateTextOnly ContainsText");
+        Assert(textOnly.GetText() == sample, "CreateTextOnly GetText");
+        Assert(textOnly.GetDataPresent(DataFormats.UnicodeText), "CreateTextOnly GetDataPresent(UnicodeText)");
+        Assert(textOnly.GetDataPresent(DataFormats.Text), "CreateTextOnly GetDataPresent(Text)");
+        Assert((textOnly.GetData(DataFormats.UnicodeText) as string) == sample, "CreateTextOnly GetData(UnicodeText)");
+        Assert((textOnly.GetData(DataFormats.Text) as string) == sample, "CreateTextOnly GetData(Text)");
+
+        // Native COM formats: CF_UNICODETEXT & CF_TEXT present, CF_HDROP absent
+        List<short> cfs = ReadNativeFormats(textOnly);
+        Assert(!cfs.Contains(CF_HDROP), "CreateTextOnly native formats must not contain CF_HDROP");
+        Assert(cfs.Contains(CF_UNICODETEXT), "CreateTextOnly native formats must contain CF_UNICODETEXT");
+        Assert(cfs.Contains(CF_TEXT), "CreateTextOnly native formats must contain CF_TEXT");
+
+        ComIDataObject com = (ComIDataObject)textOnly;
+        FORMATETC hdropFmt = MakeFormat(CF_HDROP);
+        Assert(com.QueryGetData(ref hdropFmt) != S_OK, "CreateTextOnly QueryGetData(CF_HDROP) rejected");
+        Assert(ReadNativeUnicodeText(com) == sample, "CreateTextOnly native CF_UNICODETEXT");
+        Assert(ReadNativeAnsiText(com) != null, "CreateTextOnly native CF_TEXT");
     }
 
     static void TestComSimulatedSuccess()
@@ -430,11 +739,27 @@ class DropTest
     [STAThread]
     static void Main()
     {
-        TestConstructorValidation();
-        TestNormalFileDropReads();
-        TestComSimulatedSuccess();
-        TestCancelAndNonConfirmation();
-        TestMalformedAndOwnershipFailures();
-        Console.WriteLine("PASS ConfirmedDropData COM receipt, validation, ownership and FileDrop tests");
+        uint clipSeqBefore = GetClipboardSequenceNumber();
+        string tempRoot = Path.Combine(Path.GetTempPath(), "drop-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            TestConstructorValidation();
+            TestNormalFileDropReads();
+            TestTxtFormatsAndBoms(tempRoot);
+            TestNonTxtAndFallbackCases(tempRoot);
+            TestCreateTextOnly(tempRoot);
+            TestComSimulatedSuccess();
+            TestCancelAndNonConfirmation();
+            TestMalformedAndOwnershipFailures();
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, true); }
+            catch { }
+        }
+        uint clipSeqAfter = GetClipboardSequenceNumber();
+        Assert(clipSeqBefore == clipSeqAfter, "drag data operations must not modify user clipboard");
+        Console.WriteLine("PASS ConfirmedDropData COM receipt, validation, ownership, FileDrop and txt plain-text tests");
     }
 }

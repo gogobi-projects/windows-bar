@@ -1,23 +1,41 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
+using System.Security;
+using System.Text;
 using System.Windows.Forms;
 using ComIDataObject = System.Runtime.InteropServices.ComTypes.IDataObject;
 
 /// <summary>
-/// OLE DataObject carrying a FileDrop path that confirms copy completion only
-/// when Windows Shell sends an explicit completed COPY receipt via COM SetData.
+/// OLE DataObject carrying a FileDrop path (and plain text for eligible .txt files)
+/// that confirms copy completion only when Windows Shell sends an explicit completed
+/// COPY receipt via COM SetData.
 /// </summary>
 internal sealed class ConfirmedDropData : DataObject, ComIDataObject
 {
+    internal const int MaxTextBytes = 1024 * 1024;
+
     const uint DropEffectCopy = 1u;
 
+    const int S_OK = 0;
+    const int S_FALSE = 1;
+    const int E_INVALIDARG = unchecked((int)0x80070057);
     const int DV_E_FORMATETC = unchecked((int)0x80040064);
     const int DV_E_STGMEDIUM = unchecked((int)0x80040066);
     const int DV_E_LINDEX = unchecked((int)0x80040068);
     const int DV_E_TYMED = unchecked((int)0x80040069);
     const int DV_E_DVASPECT = unchecked((int)0x8004006B);
 
+    const ushort CfText = 1;
+    const ushort CfUnicodeText = 13;
+    const ushort CfHdrop = 15;
+
+    static readonly ushort FileNameWFormat =
+        unchecked((ushort)DataFormats.GetFormat("FileNameW").Id);
+    static readonly ushort FileNameFormat =
+        unchecked((ushort)DataFormats.GetFormat("FileName").Id);
     static readonly ushort LogicalPerformedDropEffectFormat =
         unchecked((ushort)DataFormats.GetFormat("Logical Performed DropEffect").Id);
     static readonly ushort PasteSucceededFormat =
@@ -54,13 +72,261 @@ internal sealed class ConfirmedDropData : DataObject, ComIDataObject
         this.innerCom = inner;
     }
 
+    static public DataObject CreateTextOnly(string path)
+    {
+        string text = TryReadPlainText(path);
+        if (text == null)
+            return null;
+
+        DataObject textData = new DataObject();
+        textData.SetData(DataFormats.UnicodeText, true, text);
+        textData.SetData(DataFormats.Text, true, text);
+        return textData;
+    }
+
     static DataObject CreateInnerDataObject(string path)
     {
         if (path == null)
             throw new ArgumentNullException("path");
         if (path.Trim().Length == 0)
             throw new ArgumentException("Drop path must not be empty.", "path");
-        return new DataObject(DataFormats.FileDrop, new[] { path });
+
+        DataObject inner = new DataObject();
+        inner.SetData(DataFormats.FileDrop, true, new[] { path });
+
+        string text = TryReadPlainText(path);
+        if (text != null)
+        {
+            inner.SetData(DataFormats.UnicodeText, true, text);
+            inner.SetData(DataFormats.Text, true, text);
+        }
+
+        return inner;
+    }
+
+    static string TryReadPlainText(string path)
+    {
+        if (path == null || path.Trim().Length == 0)
+            return null;
+
+        try
+        {
+            if (!string.Equals(Path.GetExtension(path), ".txt", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            FileInfo info = new FileInfo(path);
+            if (!info.Exists)
+                return null;
+
+            FileAttributes attrs = info.Attributes;
+            if ((attrs & (FileAttributes.Directory | FileAttributes.Offline)) != 0)
+                return null;
+
+            long fileLength = info.Length;
+            if (fileLength > MaxTextBytes)
+                return null;
+
+            using (FileStream fs = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                4096,
+                FileOptions.SequentialScan))
+            {
+                int initialCap = fileLength > 0 && fileLength <= MaxTextBytes
+                    ? (int)fileLength + 1
+                    : 4096;
+                byte[] buffer = new byte[Math.Min(MaxTextBytes + 1, initialCap)];
+                int totalRead = 0;
+
+                while (true)
+                {
+                    int space = buffer.Length - totalRead;
+                    if (space == 0)
+                    {
+                        if (buffer.Length > MaxTextBytes)
+                            return null;
+                        int nextSize = Math.Min(MaxTextBytes + 1, buffer.Length * 2);
+                        byte[] grown = new byte[nextSize];
+                        Buffer.BlockCopy(buffer, 0, grown, 0, totalRead);
+                        buffer = grown;
+                        space = buffer.Length - totalRead;
+                    }
+
+                    int read = fs.Read(buffer, totalRead, space);
+                    if (read <= 0)
+                        break;
+
+                    totalRead += read;
+                    if (totalRead > MaxTextBytes)
+                        return null;
+                }
+
+                return DecodePlainText(buffer, totalRead);
+            }
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+        catch (NotSupportedException)
+        {
+            return null;
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
+        catch (SecurityException)
+        {
+            return null;
+        }
+    }
+
+    static string DecodePlainText(byte[] bytes, int length)
+    {
+        if (length == 0)
+            return string.Empty;
+
+        Encoding encoding = null;
+        int offset = 0;
+
+        if (length >= 4 && bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] == 0xFE && bytes[3] == 0xFF)
+        {
+            encoding = new UTF32Encoding(true, false, true);
+            offset = 4;
+        }
+        else if (length >= 4 && bytes[0] == 0xFF && bytes[1] == 0xFE && bytes[2] == 0x00 && bytes[3] == 0x00)
+        {
+            encoding = new UTF32Encoding(false, false, true);
+            offset = 4;
+        }
+        else if (length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+        {
+            encoding = new UTF8Encoding(false, true);
+            offset = 3;
+        }
+        else if (length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+        {
+            encoding = new UnicodeEncoding(true, false, true);
+            offset = 2;
+        }
+        else if (length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+        {
+            encoding = new UnicodeEncoding(false, false, true);
+            offset = 2;
+        }
+        else
+        {
+            if (ContainsDisallowedControlByte(bytes, length))
+                return null;
+            encoding = new UTF8Encoding(false, true);
+        }
+
+        string decoded;
+        try
+        {
+            decoded = encoding.GetString(bytes, offset, length - offset);
+        }
+        catch (DecoderFallbackException)
+        {
+            return null;
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+
+        if (ContainsDisallowedControlChar(decoded))
+            return null;
+
+        return decoded;
+    }
+
+    static bool ContainsDisallowedControlByte(byte[] bytes, int length)
+    {
+        for (int i = 0; i < length; i++)
+        {
+            byte b = bytes[i];
+            if ((b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D) || b == 0x7F)
+                return true;
+        }
+        return false;
+    }
+
+    static bool ContainsDisallowedControlChar(string text)
+    {
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if ((c < ' ' && c != '\t' && c != '\n' && c != '\r') || c == '\x007F')
+                return true;
+        }
+        return false;
+    }
+
+    static int GetManagedFormatRank(string format)
+    {
+        if (string.Equals(format, DataFormats.FileDrop, StringComparison.Ordinal))
+            return 0;
+        if (string.Equals(format, "FileNameW", StringComparison.Ordinal))
+            return 1;
+        if (string.Equals(format, "FileName", StringComparison.Ordinal))
+            return 2;
+        if (string.Equals(format, DataFormats.UnicodeText, StringComparison.Ordinal))
+            return 3;
+        if (string.Equals(format, DataFormats.Text, StringComparison.Ordinal))
+            return 4;
+        return 5;
+    }
+
+    static int GetComFormatRank(FORMATETC format)
+    {
+        ushort cf = unchecked((ushort)format.cfFormat);
+        if (cf == CfHdrop)
+            return 0;
+        if (cf == FileNameWFormat)
+            return 1;
+        if (cf == FileNameFormat)
+            return 2;
+        if (cf == CfUnicodeText)
+            return 3;
+        if (cf == CfText)
+            return 4;
+        return 5;
+    }
+
+    static string[] OrderManagedFormats(string[] formats)
+    {
+        if (formats == null || formats.Length <= 1)
+            return formats;
+
+        string[] ordered = new string[formats.Length];
+        Array.Copy(formats, ordered, formats.Length);
+        Array.Sort(ordered, delegate(string a, string b)
+        {
+            int ra = GetManagedFormatRank(a);
+            int rb = GetManagedFormatRank(b);
+            if (ra != rb)
+                return ra.CompareTo(rb);
+            return Array.IndexOf(formats, a).CompareTo(Array.IndexOf(formats, b));
+        });
+        return ordered;
+    }
+
+    public override string[] GetFormats()
+    {
+        return OrderManagedFormats(base.GetFormats());
+    }
+
+    public override string[] GetFormats(bool autoConvert)
+    {
+        return OrderManagedFormats(base.GetFormats(autoConvert));
     }
 
     public bool CopyConfirmed
@@ -153,7 +419,39 @@ internal sealed class ConfirmedDropData : DataObject, ComIDataObject
 
     IEnumFORMATETC ComIDataObject.EnumFormatEtc(DATADIR direction)
     {
-        return innerCom.EnumFormatEtc(direction);
+        IEnumFORMATETC innerEnum = innerCom.EnumFormatEtc(direction);
+        if (direction != DATADIR.DATADIR_GET || innerEnum == null)
+            return innerEnum;
+
+        List<FORMATETC> items = new List<FORMATETC>();
+        FORMATETC[] buf = new FORMATETC[1];
+        int[] fetched = new int[1];
+        while (innerEnum.Next(1, buf, fetched) == S_OK && fetched[0] == 1)
+            items.Add(buf[0]);
+
+        if (items.Count <= 1)
+            return new OrderedEnumFormatEtc(items.ToArray(), 0);
+
+        FORMATETC[] original = items.ToArray();
+        FORMATETC[] sorted = new FORMATETC[original.Length];
+        Array.Copy(original, sorted, original.Length);
+        int[] indices = new int[original.Length];
+        for (int i = 0; i < indices.Length; i++)
+            indices[i] = i;
+
+        Array.Sort(indices, delegate(int ia, int ib)
+        {
+            int ra = GetComFormatRank(original[ia]);
+            int rb = GetComFormatRank(original[ib]);
+            if (ra != rb)
+                return ra.CompareTo(rb);
+            return ia.CompareTo(ib);
+        });
+
+        for (int i = 0; i < indices.Length; i++)
+            sorted[i] = original[indices[i]];
+
+        return new OrderedEnumFormatEtc(sorted, 0);
     }
 
     int ComIDataObject.DAdvise(ref FORMATETC pFormatetc, ADVF advf, IAdviseSink adviseSink, out int connection)
@@ -169,5 +467,61 @@ internal sealed class ConfirmedDropData : DataObject, ComIDataObject
     int ComIDataObject.EnumDAdvise(out IEnumSTATDATA enumAdvise)
     {
         return innerCom.EnumDAdvise(out enumAdvise);
+    }
+
+    sealed class OrderedEnumFormatEtc : IEnumFORMATETC
+    {
+        readonly FORMATETC[] items;
+        int index;
+
+        public OrderedEnumFormatEtc(FORMATETC[] items, int index)
+        {
+            this.items = items;
+            this.index = index;
+        }
+
+        public int Next(int celt, FORMATETC[] rgelt, int[] pceltFetched)
+        {
+            if (celt < 0 || (celt > 0 && rgelt == null))
+                return E_INVALIDARG;
+
+            int available = items.Length - index;
+            int count = Math.Min(celt, available);
+            for (int i = 0; i < count; i++)
+                rgelt[i] = items[index + i];
+            index += count;
+
+            if (pceltFetched != null && pceltFetched.Length > 0)
+                pceltFetched[0] = count;
+
+            return count == celt ? S_OK : S_FALSE;
+        }
+
+        public int Skip(int celt)
+        {
+            if (celt < 0)
+                return E_INVALIDARG;
+
+            int available = items.Length - index;
+            if (celt <= available)
+            {
+                index += celt;
+                return S_OK;
+            }
+
+            index = items.Length;
+            return S_FALSE;
+        }
+
+        public int Reset()
+        {
+            index = 0;
+            return S_OK;
+        }
+
+        public void Clone(out IEnumFORMATETC newEnum)
+        {
+            newEnum = new OrderedEnumFormatEtc(items, index);
+        }
     }
 }

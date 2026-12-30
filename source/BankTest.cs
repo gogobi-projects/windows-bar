@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.Drawing;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -10,9 +11,10 @@ using System.Threading.Tasks;
 
 class Test
 {
-    sealed class SimulatedDataObject : Bank.IPasteDataObject
+    sealed class SimulatedDataObject : Bank.IPasteDataObject, IDisposable
     {
         readonly Dictionary<string, object> entries = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        public int DisposeCount { get; private set; }
 
         public SimulatedDataObject Set(string format, object value)
         {
@@ -31,6 +33,27 @@ class Test
             object val;
             return entries.TryGetValue(format, out val) ? val : null;
         }
+
+        public void Dispose()
+        {
+            DisposeCount++;
+        }
+    }
+
+    sealed class OversizedDummyStream : Stream
+    {
+        readonly long fakeLength;
+        public OversizedDummyStream(long fakeLength) { this.fakeLength = fakeLength; }
+        public override bool CanRead { get { return true; } }
+        public override bool CanSeek { get { return true; } }
+        public override bool CanWrite { get { return false; } }
+        public override long Length { get { return fakeLength; } }
+        public override long Position { get; set; }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) { return Position; }
+        public override void SetLength(long value) { throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) { return 0; }
+        public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
     }
 
     static void Assert(bool condition, string message)
@@ -420,5 +443,256 @@ class Test
         Assert(threwExternal && failAttempts == 3, "locked clipboard throws after max retry attempts");
 
         Console.WriteLine("PASS simulated DataObject paste, FileDrop priority, UTF-8 Unicode multiline, unique timestamped names, and locked clipboard retry");
+
+        RunImagePasteTests();
+    }
+
+    static byte[] EncodeTestPngBytes(Bitmap bmp)
+    {
+        using (var ms = new MemoryStream())
+        {
+            bmp.Save(ms, ImageFormat.Png);
+            return ms.ToArray();
+        }
+    }
+
+    static byte[] EncodeTestDibBytes(Bitmap bmp)
+    {
+        using (var ms = new MemoryStream())
+        {
+            bmp.Save(ms, ImageFormat.Bmp);
+            byte[] bmpBytes = ms.ToArray();
+            var dib = new byte[bmpBytes.Length - 14];
+            Buffer.BlockCopy(bmpBytes, 14, dib, 0, dib.Length);
+            return dib;
+        }
+    }
+
+    static Bitmap LoadSavedPng(string path)
+    {
+        byte[] bytes = File.ReadAllBytes(path);
+        using (var ms = new MemoryStream(bytes, false))
+        using (var img = Image.FromStream(ms, false, true))
+        {
+            Assert(img.RawFormat.Equals(ImageFormat.Png), "saved item is PNG format: " + path);
+            var bmp = (Bitmap)img;
+            return bmp.Clone(new Rectangle(0, 0, bmp.Width, bmp.Height), PixelFormat.Format32bppArgb);
+        }
+    }
+
+    static void RunImagePasteTests()
+    {
+        string test = Directory.CreateDirectory("work/image-paste-test-" + Guid.NewGuid().ToString("N")).FullName;
+        string root = Path.Combine(test, "bank");
+        var bank = new Bank(root);
+
+        // 1. PNG stream & image/png bytes preserve alpha transparency and trim trailing HGLOBAL padding
+        byte[] transparentPngBytes;
+        using (var alphaBmp = new Bitmap(6, 4, PixelFormat.Format32bppArgb))
+        {
+            alphaBmp.SetPixel(0, 0, Color.FromArgb(0, 0, 0, 0));
+            alphaBmp.SetPixel(1, 0, Color.FromArgb(128, 255, 16, 32));
+            alphaBmp.SetPixel(2, 0, Color.FromArgb(255, 10, 200, 30));
+            transparentPngBytes = EncodeTestPngBytes(alphaBmp);
+        }
+
+        using (var pngStream = new MemoryStream(transparentPngBytes))
+        {
+            var pastedPng = bank.AddPaste(new SimulatedDataObject().Set("PNG", pngStream));
+            Assert(pastedPng.Length == 1 && pastedPng[0] is FileInfo, "PNG stream creates single file");
+            Assert(pastedPng[0].Name.StartsWith("Image ", StringComparison.Ordinal) &&
+                string.Equals(pastedPng[0].Extension, ".png", StringComparison.OrdinalIgnoreCase),
+                "PNG stream creates timestamped .png: " + pastedPng[0].Name);
+            using (var loaded = LoadSavedPng(pastedPng[0].FullName))
+            {
+                Assert(loaded.Width == 6 && loaded.Height == 4, "PNG dimensions preserved");
+                Assert(loaded.GetPixel(0, 0).A == 0, "transparent pixel alpha preserved");
+                Color semi = loaded.GetPixel(1, 0);
+                Assert(semi.A == 128 && semi.R == 255 && semi.G == 16 && semi.B == 32, "translucent pixel preserved");
+                Assert(loaded.GetPixel(2, 0).A == 255, "opaque pixel preserved");
+            }
+        }
+
+        var paddedImagePng = new byte[transparentPngBytes.Length + 8];
+        Buffer.BlockCopy(transparentPngBytes, 0, paddedImagePng, 0, transparentPngBytes.Length);
+        var imagePngItems = bank.AddPaste(new SimulatedDataObject().Set("image/png", paddedImagePng));
+        Assert(imagePngItems.Length == 1 && imagePngItems[0].Name.StartsWith("Image ", StringComparison.Ordinal),
+            "image/png padded bytes create .png item");
+        for (int i = 0; i < paddedImagePng.Length; i++) paddedImagePng[i] = 0;
+        using (var loaded = LoadSavedPng(imagePngItems[0].FullName))
+        {
+            Assert(loaded.GetPixel(0, 0).A == 0 && loaded.GetPixel(1, 0).A == 128,
+                "mutating source byte[] does not corrupt saved transparent PNG");
+        }
+        Assert(new FileInfo(imagePngItems[0].FullName).Length == transparentPngBytes.Length,
+            "trailing HGLOBAL padding trimmed at IEND");
+
+        // 2. Bitmap & DIB screenshot formats
+        FileSystemInfo savedBitmapItem;
+        using (var screenshot = new Bitmap(8, 5, PixelFormat.Format24bppRgb))
+        {
+            screenshot.SetPixel(0, 0, Color.FromArgb(20, 40, 220));
+            screenshot.SetPixel(7, 4, Color.FromArgb(240, 200, 10));
+            var items = bank.AddPaste(new SimulatedDataObject().Set("Bitmap", screenshot));
+            Assert(items.Length == 1 && string.Equals(items[0].Extension, ".png", StringComparison.OrdinalIgnoreCase),
+                "Bitmap screenshot creates .png");
+            savedBitmapItem = items[0];
+            Assert(screenshot.Width == 8 && screenshot.Height == 5, "caller-owned Bitmap not disposed by Bank");
+        }
+        using (var loaded = LoadSavedPng(savedBitmapItem.FullName))
+        {
+            Assert(loaded.Width == 8 && loaded.Height == 5, "Bitmap screenshot dimensions preserved");
+            Color c0 = loaded.GetPixel(0, 0);
+            Color c1 = loaded.GetPixel(7, 4);
+            Assert(c0.R == 20 && c0.G == 40 && c0.B == 220, "Bitmap pixel (0,0) preserved");
+            Assert(c1.R == 240 && c1.G == 200 && c1.B == 10, "Bitmap pixel (7,4) preserved");
+        }
+
+        byte[] dibBytes;
+        using (var dibSource = new Bitmap(5, 3, PixelFormat.Format24bppRgb))
+        {
+            dibSource.SetPixel(0, 0, Color.FromArgb(12, 34, 56));
+            dibSource.SetPixel(4, 2, Color.FromArgb(98, 76, 54));
+            dibBytes = EncodeTestDibBytes(dibSource);
+        }
+        using (var dibStream = new MemoryStream(dibBytes))
+        {
+            var dibItems = bank.AddPaste(new SimulatedDataObject().Set("DeviceIndependentBitmap", dibStream));
+            Assert(dibItems.Length == 1 && string.Equals(dibItems[0].Extension, ".png", StringComparison.OrdinalIgnoreCase),
+                "DIB stream creates .png");
+            using (var loaded = LoadSavedPng(dibItems[0].FullName))
+            {
+                Assert(loaded.Width == 5 && loaded.Height == 3, "DIB dimensions preserved");
+                Color c0 = loaded.GetPixel(0, 0);
+                Color c1 = loaded.GetPixel(4, 2);
+                Assert(c0.R == 12 && c0.G == 34 && c0.B == 56, "DIB pixel (0,0) preserved");
+                Assert(c1.R == 98 && c1.G == 76 && c1.B == 54, "DIB pixel (4,2) preserved");
+            }
+        }
+
+        // 3. Priority: FileDrop > PNG / image/png > Bitmap > DIB > Text
+        string dropFile = Path.Combine(test, "drop-first.txt");
+        File.WriteAllText(dropFile, "file-wins");
+        var fileWins = bank.AddPaste(new SimulatedDataObject()
+            .Set("FileDrop", new string[] { dropFile })
+            .Set("PNG", transparentPngBytes)
+            .Set("UnicodeText", "text-loses"));
+        Assert(fileWins.Length == 1 && fileWins[0].Name == "drop-first.txt", "FileDrop beats PNG and text");
+
+        using (var opaqueShot = new Bitmap(3, 3, PixelFormat.Format24bppRgb))
+        {
+            opaqueShot.SetPixel(0, 0, Color.Red);
+            var pngWins = bank.AddPaste(new SimulatedDataObject()
+                .Set("PNG", transparentPngBytes)
+                .Set("Bitmap", opaqueShot)
+                .Set("UnicodeText", "text-loses"));
+            Assert(pngWins.Length == 1 && string.Equals(pngWins[0].Extension, ".png", StringComparison.OrdinalIgnoreCase),
+                "PNG beats Bitmap and text");
+            using (var loaded = LoadSavedPng(pngWins[0].FullName))
+            {
+                Assert(loaded.Width == 6 && loaded.GetPixel(0, 0).A == 0, "PNG chosen over opaque Bitmap");
+            }
+
+            var bmpWins = bank.AddPaste(new SimulatedDataObject()
+                .Set("Bitmap", opaqueShot)
+                .Set("DeviceIndependentBitmap", dibBytes)
+                .Set("UnicodeText", "text-loses"));
+            Assert(bmpWins.Length == 1 && string.Equals(bmpWins[0].Extension, ".png", StringComparison.OrdinalIgnoreCase),
+                "Bitmap beats DIB and text");
+            using (var loaded = LoadSavedPng(bmpWins[0].FullName))
+            {
+                Assert(loaded.Width == 3 && loaded.Height == 3, "Bitmap chosen over DIB");
+            }
+        }
+
+        var dibWins = bank.AddPaste(new SimulatedDataObject()
+            .Set("DeviceIndependentBitmap", dibBytes)
+            .Set("UnicodeText", "text-loses"));
+        Assert(dibWins.Length == 1 && string.Equals(dibWins[0].Extension, ".png", StringComparison.OrdinalIgnoreCase),
+            "DIB beats text");
+
+        // 4. Invalid image fallback and size bounds
+        byte[] truncatedPng = new byte[transparentPngBytes.Length - 20];
+        Buffer.BlockCopy(transparentPngBytes, 0, truncatedPng, 0, truncatedPng.Length);
+
+        byte[] ihdrBombPng = (byte[])transparentPngBytes.Clone();
+        ihdrBombPng[16] = 0x00; ihdrBombPng[17] = 0x00; ihdrBombPng[18] = 0x75; ihdrBombPng[19] = 0x30; // 30000 px wide
+        ihdrBombPng[20] = 0x00; ihdrBombPng[21] = 0x00; ihdrBombPng[22] = 0x75; ihdrBombPng[23] = 0x30; // 30000 px high
+
+        using (var fallbackBmp = new Bitmap(2, 2, PixelFormat.Format24bppRgb))
+        {
+            fallbackBmp.SetPixel(1, 1, Color.Lime);
+            var pngFallbackToBmp = bank.AddPaste(new SimulatedDataObject()
+                .Set("PNG", truncatedPng)
+                .Set("image/png", ihdrBombPng)
+                .Set("Bitmap", fallbackBmp)
+                .Set("UnicodeText", "fallback-text"));
+            Assert(pngFallbackToBmp.Length == 1 && string.Equals(pngFallbackToBmp[0].Extension, ".png", StringComparison.OrdinalIgnoreCase),
+                "invalid PNG and oversized IHDR fall back to Bitmap");
+            using (var loaded = LoadSavedPng(pngFallbackToBmp[0].FullName))
+            {
+                Assert(loaded.Width == 2 && loaded.Height == 2, "fallback Bitmap dimensions match");
+            }
+        }
+
+        var invalidAllToText = bank.AddPaste(new SimulatedDataObject()
+            .Set("PNG", new byte[] { 1, 2, 3, 4, 5 })
+            .Set("image/png", new OversizedDummyStream((long)Bank.MaxClipboardImageBytes + 1))
+            .Set("Bitmap", new object())
+            .Set("DeviceIndependentBitmap", new byte[] { 9, 8, 7, 6 })
+            .Set("UnicodeText", "recovered-text"));
+        Assert(invalidAllToText.Length == 1 && string.Equals(invalidAllToText[0].Extension, ".txt", StringComparison.OrdinalIgnoreCase) &&
+            File.ReadAllText(invalidAllToText[0].FullName, Encoding.UTF8) == "recovered-text",
+            "invalid/oversized images fall back cleanly to UnicodeText");
+
+        Assert(bank.AddPaste(new SimulatedDataObject().Set("PNG", ihdrBombPng)).Length == 0,
+            "invalid PNG alone is a no-op");
+        bool threwOnInvalidAddPng = false;
+        try { bank.AddPng(truncatedPng); }
+        catch (ArgumentException) { threwOnInvalidAddPng = true; }
+        Assert(threwOnInvalidAddPng, "direct AddPng rejects truncated PNG");
+        Assert(Directory.GetDirectories(root, ".*").Where(d => !d.EndsWith(".archive", StringComparison.OrdinalIgnoreCase)).Count() == 0,
+            "no leftover staging directories after failed AddPng");
+
+        // 5. Unique naming under sequential/concurrent pastes, persistence across reload, export & archive
+        var seqPngNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < 4; i++)
+        {
+            var item = bank.AddPng(transparentPngBytes);
+            Assert(seqPngNames.Add(item.Name), "sequential image paste produced duplicate name: " + item.Name);
+        }
+        var parallelPngNames = new string[8];
+        Parallel.For(0, parallelPngNames.Length, i =>
+        {
+            var item = bank.AddPng(transparentPngBytes);
+            parallelPngNames[i] = item.Name;
+        });
+        Assert(parallelPngNames.Distinct(StringComparer.OrdinalIgnoreCase).Count() == parallelPngNames.Length,
+            "concurrent image pastes have unique names");
+
+        var reloaded = new Bank(root).Load();
+        Assert(reloaded.Any(x => x.Name == imagePngItems[0].Name), "pasted PNG persists across Bank reload");
+        var reloadedMatch = reloaded.First(x => x.Name == imagePngItems[0].Name);
+        using (var loaded = LoadSavedPng(reloadedMatch.FullName))
+        {
+            Assert(loaded.GetPixel(0, 0).A == 0 && loaded.GetPixel(1, 0).A == 128, "reloaded PNG preserves transparency");
+        }
+
+        string desktop = Directory.CreateDirectory(Path.Combine(test, "desktop")).FullName;
+        string exportedPng = Export.CopyUniqueAtomic(reloadedMatch, desktop);
+        Assert(File.ReadAllBytes(exportedPng).SequenceEqual(transparentPngBytes), "exported PNG matches bytes");
+        var archivedPng = bank.Archive(reloadedMatch);
+        Assert(!bank.Load().Any(x => x.FullName == reloadedMatch.FullName), "archived PNG hidden from Load");
+        var restoredPng = bank.Restore(archivedPng);
+        Assert(bank.Load().Any(x => x.FullName == restoredPng.FullName), "restored PNG back in bank");
+
+        // 6. ReadPastePayloadWithRetry disposes disposable data object on every attempt
+        var disposableData = new SimulatedDataObject().Set("PNG", transparentPngBytes);
+        var payload = Bank.ReadPastePayloadWithRetry(delegate { return disposableData; }, 2, 1);
+        Assert(payload != null && payload.PngBytes != null && payload.PngBytes.Length == transparentPngBytes.Length,
+            "ReadPastePayloadWithRetry extracts detached PNG bytes");
+        Assert(disposableData.DisposeCount == 1, "ReadPastePayloadWithRetry disposes data object");
+
+        Console.WriteLine("PASS simulated image paste: PNG/image/png transparency, Bitmap/DIB screenshots, priority, invalid fallback, bounds, disposal and persistence");
     }
 }

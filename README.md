@@ -18,7 +18,9 @@ To check that icons stay anchored as the panel opens, run `..\perf\reveal.ps1 -E
 
 ## Using the shelf
 
-- Drop files or folders on the bar, or hover over it and press **Ctrl+V**. Pasting plain text creates a UTF-8 `.txt` file. You can also right-click the shelf to paste.
+- Drop files or folders on the bar, or hover over it and press **Ctrl+V**. Paste a screenshot or copied picture to save a PNG, or paste plain text to create a UTF-8 `.txt` file. Pictures copied as files from Explorer keep their original format. You can also right-click the shelf to paste.
+- Drag a readable .txt file of up to 1 MiB into a text editor to insert its contents, or onto a file upload control to attach it. The receiving app chooses the format. If it prefers attachments, hold Ctrl as you start dragging to offer only plain text. Larger files and unsupported encodings are still available as files with a normal drag.
+- Scroll up over a picture thumbnail to enlarge it. Scroll down to zoom out, or move the pointer away to dismiss the preview. Scroll over filenames or the black margin to browse the bank.
 - When you drag an icon to empty Desktop space, File Bank clears the entry only after the copy finishes. The original source stays untouched. Use **Ctrl+C** to keep the entry when copying out.
 - Drop onto empty Desktop space to place the icon near the pointer. Windows grid and auto-arrange settings can affect its final position. File Bank keeps both copies when names match. For example, a second `Report.pdf` becomes `Report (2).pdf`. This behavior applies only to drags from File Bank.
 - Double-click to locate a saved copy. Right-click for more options or to exit.
@@ -27,4 +29,4 @@ Icons turn gray during a drag or tracked Desktop copy. Failed, canceled, and unc
 
 File Bank stores independent copies in `FileBankData` beside the executable. Keep that directory when moving or updating the app. Deleting it removes the saved copies and dock position.
 
-Storage is limited by free disk space. File Bank skips whole drives, folders containing the bank, and items containing links or reparse points. Clipboard paste accepts Explorer items and text.
+Storage is limited by free disk space. File Bank skips whole drives, folders containing the bank, and items containing links or reparse points. Clipboard paste accepts Explorer items, pictures, and text.

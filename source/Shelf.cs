@@ -313,6 +313,9 @@ sealed partial class Shelf : Form
     bool menuClosedHooked;
     Task queue = Task.FromResult(0);
     bool uiResourcesDisposed;
+    PictureZoom pictureZoom;
+    int zoomWheelDelta;
+    bool textOnlyExport;
 
     [StructLayout(LayoutKind.Sequential)]
     struct TRACKMOUSEEVENT {
@@ -395,6 +398,7 @@ sealed partial class Shelf : Form
             }
             if (pointerInside) {
                 pointerInside = false;
+                DismissPictureZoom();
                 long leaveDeadline = DeadlineTicks(LeaveCollapseDelayMs);
                 if (leaveAtTicks > leaveDeadline) leaveAtTicks = leaveDeadline;
             }
@@ -422,6 +426,10 @@ sealed partial class Shelf : Form
         UnregisterPasteHotkey();
         if (uiResourcesDisposed) return;
         uiResourcesDisposed = true;
+        if (pictureZoom != null) {
+            pictureZoom.Dispose();
+            pictureZoom = null;
+        }
         if (animation != null) animation.Dispose();
         timer.Dispose();
         menu.Dispose();
@@ -527,6 +535,7 @@ sealed partial class Shelf : Form
     }
 
     void HandlePointerLeave() {
+        DismissPictureZoom();
         if (hover != -1) { hover = -1; PresentFrame(); }
         suppressHotkeyUntilPointerActivity = false;
         if (pointerInside) {
@@ -601,6 +610,7 @@ sealed partial class Shelf : Form
     void RefreshWorkingArea() {
         Rectangle nextArea = Screen.FromRectangle(LiveBounds()).WorkingArea;
         if (nextArea != area) {
+            DismissPictureZoom();
             area = nextArea;
             Arrange();
         }
@@ -635,6 +645,7 @@ sealed partial class Shelf : Form
 
     void StartTransition(bool show, double fullDurationMs) {
         if (show) suppressHoverUntilCollapsed = false;
+        else DismissPictureZoom();
         expanded = show;
         hover = -1;
         origin = openness;
@@ -674,6 +685,7 @@ sealed partial class Shelf : Form
             leaveAtTicks = DeadlineTicks(pointerInside ? LeaveCollapseDelayMs : ProgrammaticExpandLingerMs);
             timer.Start();
         } else {
+            DismissPictureZoom();
             pointerInside = false;
             suppressHotkeyUntilPointerActivity = false;
             leaveAtTicks = 0;
@@ -699,6 +711,7 @@ sealed partial class Shelf : Form
     }
 
     void RefreshFiles(bool keepScroll) {
+        DismissPictureZoom();
         files = bank.Load();
         Arrange();
         if (keepScroll) {
@@ -783,14 +796,254 @@ sealed partial class Shelf : Form
         }
     }
 
-    sealed class WinFormsPasteDataObject : Bank.IPasteDataObject {
+    sealed class WinFormsPasteDataObject : Bank.IPasteDataObject, IDisposable {
+        const int CfBitmap = 2;
+        const int CfDib = 8;
+        const int ClipbrdECantOpen = unchecked((int)0x800401D0);
+        const int StatFlagNoname = 1;
+
+        [DllImport("ole32.dll")]
+        static extern void ReleaseStgMedium(ref System.Runtime.InteropServices.ComTypes.STGMEDIUM pmedium);
+
+        [DllImport("kernel32.dll")]
+        static extern UIntPtr GlobalSize(IntPtr hMem);
+
+        [DllImport("kernel32.dll")]
+        static extern IntPtr GlobalLock(IntPtr hMem);
+
+        [DllImport("kernel32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool GlobalUnlock(IntPtr hMem);
+
         readonly IDataObject data;
+        readonly List<IDisposable> ownedDisposables = new List<IDisposable>();
+        bool disposed;
+
         public WinFormsPasteDataObject(IDataObject data) { this.data = data; }
-        public bool GetDataPresent(string format, bool autoConvert) {
-            return data != null && data.GetDataPresent(format, autoConvert);
+
+        public void Dispose() {
+            if (disposed) return;
+            disposed = true;
+            for (int i = 0; i < ownedDisposables.Count; i++) {
+                try { ownedDisposables[i].Dispose(); }
+                catch (Exception) { }
+            }
+            ownedDisposables.Clear();
         }
+
+        static bool IsAutoConvertAllowedFormat(string format) {
+            return string.Equals(format, "FileDrop", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(format, "UnicodeText", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(format, "Text", StringComparison.OrdinalIgnoreCase);
+        }
+
+        static bool IsImageFormat(string format) {
+            return string.Equals(format, "PNG", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(format, "image/png", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(format, "Bitmap", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(format, "DeviceIndependentBitmap", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public bool GetDataPresent(string format, bool autoConvert) {
+            if (data == null || disposed || string.IsNullOrEmpty(format)) return false;
+            if (IsAutoConvertAllowedFormat(format)) return data.GetDataPresent(format, autoConvert);
+            if (IsImageFormat(format)) return data.GetDataPresent(format, false);
+            return false;
+        }
+
         public object GetData(string format, bool autoConvert) {
-            return data == null ? null : data.GetData(format, autoConvert);
+            if (data == null || disposed || string.IsNullOrEmpty(format)) return null;
+            if (IsAutoConvertAllowedFormat(format)) return data.GetData(format, autoConvert);
+
+            var comData = data as System.Runtime.InteropServices.ComTypes.IDataObject;
+            if (string.Equals(format, "PNG", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(format, "image/png", StringComparison.OrdinalIgnoreCase)) {
+                byte[] bytes;
+                bool handled;
+                if (TryReadComBytes(comData, unchecked((short)DataFormats.GetFormat(format).Id), true, Bank.MaxClipboardImageBytes, out bytes, out handled))
+                    return bytes;
+                return handled ? null : data.GetData(format, false);
+            }
+
+            if (string.Equals(format, "DeviceIndependentBitmap", StringComparison.OrdinalIgnoreCase)) {
+                byte[] bytes;
+                bool handled;
+                if (TryReadComBytes(comData, CfDib, false, Bank.MaxClipboardImageBytes, out bytes, out handled))
+                    return bytes;
+                return handled ? null : data.GetData("DeviceIndependentBitmap", false);
+            }
+
+            if (string.Equals(format, "Bitmap", StringComparison.OrdinalIgnoreCase)) {
+                Bitmap bmp;
+                bool handled;
+                if (TryReadComHBitmap(comData, out bmp, out handled))
+                    return bmp;
+                return handled ? null : data.GetData("Bitmap", false) as Image;
+            }
+
+            return null;
+        }
+
+        static bool TryReadComBytes(
+            System.Runtime.InteropServices.ComTypes.IDataObject comData,
+            short cfFormat,
+            bool allowStream,
+            int maxBytes,
+            out byte[] bytes,
+            out bool handled) {
+            bytes = null;
+            handled = false;
+            if (comData == null) return false;
+
+            if (TryReadComTymed(comData, cfFormat, System.Runtime.InteropServices.ComTypes.TYMED.TYMED_HGLOBAL, maxBytes, out bytes, out handled))
+                return true;
+            if (bytes == null && allowStream) {
+                bool streamHandled;
+                if (TryReadComTymed(comData, cfFormat, System.Runtime.InteropServices.ComTypes.TYMED.TYMED_ISTREAM, maxBytes, out bytes, out streamHandled)) {
+                    handled = true;
+                    return true;
+                }
+                handled = handled || streamHandled;
+            }
+            return false;
+        }
+
+        static bool TryReadComTymed(
+            System.Runtime.InteropServices.ComTypes.IDataObject comData,
+            short cfFormat,
+            System.Runtime.InteropServices.ComTypes.TYMED tymed,
+            int maxBytes,
+            out byte[] bytes,
+            out bool handled) {
+            bytes = null;
+            handled = false;
+            var fmt = new System.Runtime.InteropServices.ComTypes.FORMATETC {
+                cfFormat = cfFormat,
+                ptd = IntPtr.Zero,
+                dwAspect = System.Runtime.InteropServices.ComTypes.DVASPECT.DVASPECT_CONTENT,
+                lindex = -1,
+                tymed = tymed
+            };
+            var stg = new System.Runtime.InteropServices.ComTypes.STGMEDIUM();
+            try {
+                comData.GetData(ref fmt, out stg);
+            } catch (COMException ex) {
+                if (ex.ErrorCode == ClipbrdECantOpen) throw;
+                handled = true;
+                return false;
+            } catch (ExternalException) {
+                throw;
+            }
+
+            if (stg.tymed == System.Runtime.InteropServices.ComTypes.TYMED.TYMED_NULL)
+                return false;
+
+            handled = true;
+            try {
+                if (stg.tymed == System.Runtime.InteropServices.ComTypes.TYMED.TYMED_HGLOBAL && stg.unionmember != IntPtr.Zero) {
+                    bytes = ReadHGlobalBounded(stg.unionmember, maxBytes);
+                    return bytes != null;
+                }
+                if (stg.tymed == System.Runtime.InteropServices.ComTypes.TYMED.TYMED_ISTREAM && stg.unionmember != IntPtr.Zero) {
+                    bytes = ReadIStreamBounded(stg.unionmember, maxBytes);
+                    return bytes != null;
+                }
+                return false;
+            } finally {
+                ReleaseStgMedium(ref stg);
+            }
+        }
+
+        bool TryReadComHBitmap(
+            System.Runtime.InteropServices.ComTypes.IDataObject comData,
+            out Bitmap bitmap,
+            out bool handled) {
+            bitmap = null;
+            handled = false;
+            if (comData == null) return false;
+
+            var fmt = new System.Runtime.InteropServices.ComTypes.FORMATETC {
+                cfFormat = CfBitmap,
+                ptd = IntPtr.Zero,
+                dwAspect = System.Runtime.InteropServices.ComTypes.DVASPECT.DVASPECT_CONTENT,
+                lindex = -1,
+                tymed = System.Runtime.InteropServices.ComTypes.TYMED.TYMED_GDI
+            };
+            var stg = new System.Runtime.InteropServices.ComTypes.STGMEDIUM();
+            try {
+                comData.GetData(ref fmt, out stg);
+            } catch (COMException ex) {
+                if (ex.ErrorCode == ClipbrdECantOpen) throw;
+                handled = true;
+                return false;
+            } catch (ExternalException) {
+                throw;
+            }
+
+            if (stg.tymed == System.Runtime.InteropServices.ComTypes.TYMED.TYMED_NULL)
+                return false;
+
+            handled = true;
+            try {
+                if (stg.tymed == System.Runtime.InteropServices.ComTypes.TYMED.TYMED_GDI && stg.unionmember != IntPtr.Zero) {
+                    bitmap = Image.FromHbitmap(stg.unionmember);
+                    ownedDisposables.Add(bitmap);
+                    return true;
+                }
+                return false;
+            } catch (ArgumentException) {
+                return false;
+            } catch (ExternalException) {
+                return false;
+            } finally {
+                ReleaseStgMedium(ref stg);
+            }
+        }
+
+        static byte[] ReadHGlobalBounded(IntPtr hMem, int maxBytes) {
+            ulong size = GlobalSize(hMem).ToUInt64();
+            if (size == 0 || size > (ulong)maxBytes) return null;
+            IntPtr ptr = GlobalLock(hMem);
+            if (ptr == IntPtr.Zero) return null;
+            try {
+                var bytes = new byte[(int)size];
+                Marshal.Copy(ptr, bytes, 0, (int)size);
+                return bytes;
+            } finally {
+                GlobalUnlock(hMem);
+            }
+        }
+
+        static byte[] ReadIStreamBounded(IntPtr unk, int maxBytes) {
+            var stream = Marshal.GetObjectForIUnknown(unk) as System.Runtime.InteropServices.ComTypes.IStream;
+            if (stream == null) return null;
+            IntPtr pcbRead = IntPtr.Zero;
+            try {
+                System.Runtime.InteropServices.ComTypes.STATSTG stat;
+                stream.Stat(out stat, StatFlagNoname);
+                if (stat.cbSize > maxBytes) return null;
+                int capacity = stat.cbSize > 0 ? (int)stat.cbSize : 0;
+                pcbRead = Marshal.AllocCoTaskMem(4);
+                var buffer = new byte[81920];
+                using (var ms = new MemoryStream(capacity)) {
+                    int total = 0;
+                    while (true) {
+                        Marshal.WriteInt32(pcbRead, 0);
+                        stream.Read(buffer, buffer.Length, pcbRead);
+                        int read = Marshal.ReadInt32(pcbRead);
+                        if (read <= 0) break;
+                        if (read > maxBytes - total) return null;
+                        ms.Write(buffer, 0, read);
+                        total += read;
+                    }
+                    return total > 0 ? ms.ToArray() : null;
+                }
+            } catch (COMException) {
+                return null;
+            } finally {
+                if (pcbRead != IntPtr.Zero) Marshal.FreeCoTaskMem(pcbRead);
+                if (Marshal.IsComObject(stream)) Marshal.ReleaseComObject(stream);
+            }
         }
     }
 
@@ -799,8 +1052,7 @@ sealed partial class Shelf : Form
         return data == null ? null : new WinFormsPasteDataObject(data);
     }
 
-    async void ImportText(string text) {
-        if (string.IsNullOrEmpty(text)) return;
+    async void ImportGenerated(Action addItem) {
         Expand(true);
         pending++;
         PresentFrame();
@@ -808,7 +1060,7 @@ sealed partial class Shelf : Form
         var previous = queue;
         queue = Task.Run(async delegate {
             await previous.ConfigureAwait(false);
-            try { bank.AddText(text); }
+            try { addItem(); }
             catch (Exception ex) { error = ex.Message; }
         });
         await queue.ConfigureAwait(false);
@@ -826,8 +1078,12 @@ sealed partial class Shelf : Form
             if (payload == null) return;
             if (payload.Paths != null && payload.Paths.Length > 0) {
                 Import(payload.Paths);
+            } else if (payload.PngBytes != null && payload.PngBytes.Length > 0) {
+                byte[] pngBytes = payload.PngBytes;
+                ImportGenerated(delegate { bank.AddPng(pngBytes); });
             } else if (!string.IsNullOrEmpty(payload.Text)) {
-                ImportText(payload.Text);
+                string text = payload.Text;
+                ImportGenerated(delegate { bank.AddText(text); });
             }
         } catch (Exception e) {
             ShowError(e.Message);
@@ -838,7 +1094,10 @@ sealed partial class Shelf : Form
         if (mode == Mode.Export || !e.Data.GetDataPresent(DataFormats.FileDrop)) { e.Effect = DragDropEffects.None; return; }
         e.Effect = e.AllowedEffect & DragDropEffects.Copy;
         dropping = e.Effect != DragDropEffects.None;
-        if (dropping) Expand(true);
+        if (dropping) {
+            DismissPictureZoom();
+            Expand(true);
+        }
         PresentFrame();
     }
     protected override void OnDragOver(DragEventArgs e) { e.Effect = dropping ? e.AllowedEffect & DragDropEffects.Copy : DragDropEffects.None; }
@@ -862,7 +1121,7 @@ sealed partial class Shelf : Form
     }
 
     protected override void OnQueryContinueDrag(QueryContinueDragEventArgs qcdevent) {
-        if (mode == Mode.Export && qcdevent != null && qcdevent.Action == DragAction.Drop && !qcdevent.EscapePressed) {
+        if (mode == Mode.Export && !textOnlyExport && qcdevent != null && qcdevent.Action == DragAction.Drop && !qcdevent.EscapePressed) {
             Point dropPoint = Cursor.Position;
             if ((lastDragEffect & DragDropEffects.Copy) != 0 && Export.IsDesktopBackground(dropPoint)) {
                 desktopDrop = true;
@@ -946,6 +1205,7 @@ sealed partial class Shelf : Form
 
     void MenuAt(Point p, int i) {
         if (IsDisposed || Disposing) return;
+        DismissPictureZoom();
         if (!menuClosedHooked) {
             menuClosedHooked = true;
             menu.Closed += delegate { SyncPasteHotkey(); };
@@ -1063,6 +1323,7 @@ sealed partial class Shelf : Form
 
     protected override void OnMouseDown(MouseEventArgs e) {
         Activate(); Focus();
+        DismissPictureZoom();
         int i = Hit(e.Location);
         if (e.Button == MouseButtons.Right) { MenuAt(e.Location, i); return; }
         if (e.Button != MouseButtons.Left) return;
@@ -1083,6 +1344,7 @@ sealed partial class Shelf : Form
         }
         if (Math.Abs(start.X - pt.X) + Math.Abs(start.Y - pt.Y) > 6 && e.Button == MouseButtons.Left) {
             if (mode == Mode.Handle) {
+                DismissPictureZoom();
                 mode = Mode.Moving;
                 timer.Stop();
                 if (expanded || openness > 0.0001 || animation.Enabled) {
@@ -1095,6 +1357,7 @@ sealed partial class Shelf : Form
                 return;
             }
             if (mode == Mode.File) {
+                DismissPictureZoom();
                 var draggedItem = pressed;
                 if (draggedItem != null) draggedItem.Refresh();
                 if (draggedItem == null || !draggedItem.Exists || inFlight.Contains(draggedItem.FullName)) {
@@ -1102,12 +1365,27 @@ sealed partial class Shelf : Form
                     return;
                 }
 
+                bool isTxt = !(draggedItem is DirectoryInfo) &&
+                    string.Equals(draggedItem.Extension, ".txt", StringComparison.OrdinalIgnoreCase);
+                bool textOnlyRequested = isTxt && (ModifierKeys & Keys.Control) != 0;
+                ConfirmedDropData confirmedData;
+                bool textOnly;
+                bool blockedTextOnly;
+                DataObject dragData = CreateExportDragData(draggedItem, textOnlyRequested, out confirmedData, out textOnly, out blockedTextOnly);
+                if (blockedTextOnly || dragData == null) {
+                    mode = Mode.Idle;
+                    pressed = null;
+                    if (blockedTextOnly)
+                        ShowError("Plain text drag is available only for readable .txt files up to 1 MiB.");
+                    return;
+                }
+
                 mode = Mode.Export;
+                textOnlyExport = textOnly;
                 desktopDrop = false;
                 lastDragEffect = DragDropEffects.None;
-                activeDragPath = draggedItem.FullName;
+                activeDragPath = textOnly ? null : draggedItem.FullName;
                 PresentFrame();
-                var dragData = new ConfirmedDropData(draggedItem.FullName);
                 DragDropEffects result = DragDropEffects.None;
                 bool completed = false;
                 try {
@@ -1115,6 +1393,7 @@ sealed partial class Shelf : Form
                     completed = true;
                 } finally {
                     mode = Mode.Idle;
+                    textOnlyExport = false;
                     pressed = null;
                     activeDragPath = null;
                     if (!IsDisposed) {
@@ -1126,8 +1405,19 @@ sealed partial class Shelf : Form
 
                 if (IsDisposed) return;
 
-                HandleDragExportOutcome(draggedItem, desktopDrop, result, dragData.CopyConfirmed);
+                if (!textOnly)
+                    HandleDragExportOutcome(draggedItem, desktopDrop, result, confirmedData.CopyConfirmed);
+                else
+                    PresentFrame();
                 return;
+            }
+        }
+        if (pictureZoom != null && pictureZoom.IsOpen) {
+            int zoomFileIndex;
+            Rectangle zoomCardRect;
+            if (!TryHitPictureIcon(e.Location, out zoomFileIndex, out zoomCardRect) ||
+                !string.Equals(pictureZoom.ActivePath, files[zoomFileIndex].FullName, StringComparison.OrdinalIgnoreCase)) {
+                DismissPictureZoom();
             }
         }
         int i = Hit(e.Location);
@@ -1156,14 +1446,137 @@ sealed partial class Shelf : Form
         base.OnMouseCaptureChanged(e);
     }
 
+    PictureZoom.AnchorEdge ToZoomAnchorEdge() {
+        switch (edge) {
+            case Edge.Left: return PictureZoom.AnchorEdge.Left;
+            case Edge.Top: return PictureZoom.AnchorEdge.Top;
+            case Edge.Bottom: return PictureZoom.AnchorEdge.Bottom;
+            default: return PictureZoom.AnchorEdge.Right;
+        }
+    }
+
+    static DataObject CreateExportDragData(
+        FileSystemInfo item,
+        bool ctrlHeld,
+        out ConfirmedDropData confirmedData,
+        out bool textOnly,
+        out bool blockedTextOnly) {
+        confirmedData = null;
+        textOnly = false;
+        blockedTextOnly = false;
+        if (item == null) return null;
+
+        bool isTxt = !(item is DirectoryInfo) &&
+            string.Equals(item.Extension, ".txt", StringComparison.OrdinalIgnoreCase);
+        if (isTxt && ctrlHeld) {
+            DataObject textData = ConfirmedDropData.CreateTextOnly(item.FullName);
+            if (textData == null) {
+                blockedTextOnly = true;
+                return null;
+            }
+            textOnly = true;
+            return textData;
+        }
+
+        confirmedData = new ConfirmedDropData(item.FullName);
+        return confirmedData;
+    }
+
+    static Rectangle PictureIconHitRect(Rectangle cardRect) {
+        if (cardRect.IsEmpty) return Rectangle.Empty;
+        return new Rectangle(cardRect.X + 14, cardRect.Y + 8, cardRect.Width - 28, 62);
+    }
+
+    bool TryHitPictureIcon(Point clientPoint, out int fileIndex, out Rectangle cardRect) {
+        fileIndex = -1;
+        cardRect = Rectangle.Empty;
+        if (!expanded || animation.Enabled || files == null || files.Length == 0 || !body.Contains(clientPoint))
+            return false;
+
+        int count = CardCount;
+        for (int slot = 0; slot < count; slot++) {
+            int index = first + slot;
+            if (index >= files.Length) break;
+            Rectangle rect = CardRect(slot);
+            if (!rect.Contains(clientPoint)) continue;
+            FileSystemInfo item = files[index];
+            if (item == null || !IsPictureFile(item)) return false;
+            if (!PictureIconHitRect(rect).Contains(clientPoint)) return false;
+            fileIndex = index;
+            cardRect = rect;
+            return true;
+        }
+        return false;
+    }
+
+    PictureZoom EnsurePictureZoom() {
+        if (pictureZoom == null)
+            pictureZoom = new PictureZoom(LoadPicturePreview);
+        return pictureZoom;
+    }
+
+    void DismissPictureZoom() {
+        zoomWheelDelta = 0;
+        if (pictureZoom != null && pictureZoom.IsOpen)
+            pictureZoom.Dismiss();
+    }
+
+    bool HandlePictureZoomWheel(int delta, FileSystemInfo item, Rectangle cardRect) {
+        if (item == null || string.IsNullOrEmpty(item.FullName)) return false;
+        if (delta == 0) return true;
+        if (zoomWheelDelta != 0 && Math.Sign(zoomWheelDelta) != Math.Sign(delta))
+            zoomWheelDelta = 0;
+
+        zoomWheelDelta += delta;
+        int steps = zoomWheelDelta / 120;
+        zoomWheelDelta %= 120;
+        if (steps == 0) return true;
+
+        Rectangle shelfScreenBounds = LiveBounds();
+        Rectangle cardScreenBounds = new Rectangle(ClientToScreenPoint(cardRect.Location), cardRect.Size);
+        PictureZoom zoom = EnsurePictureZoom();
+        bool stillOpen = zoom.AdjustLevel(
+            steps,
+            item.FullName,
+            ToZoomAnchorEdge(),
+            shelfScreenBounds,
+            cardScreenBounds,
+            area);
+        if (!stillOpen)
+            zoomWheelDelta = 0;
+        return true;
+    }
+
     protected override void OnMouseWheel(MouseEventArgs e) {
-        Expand(true); wheel += e.Delta;
+        Expand(true);
+        int fileIndex;
+        Rectangle cardRect;
+        bool overPictureIcon = TryHitPictureIcon(e.Location, out fileIndex, out cardRect);
+        bool zoomOpen = pictureZoom != null && pictureZoom.IsOpen;
+        bool sameZoomItem = zoomOpen && overPictureIcon &&
+            string.Equals(pictureZoom.ActivePath, files[fileIndex].FullName, StringComparison.OrdinalIgnoreCase);
+
+        if (sameZoomItem || (!zoomOpen && overPictureIcon && e.Delta > 0)) {
+            if (HandlePictureZoomWheel(e.Delta, files[fileIndex], cardRect))
+                return;
+        } else if (zoomOpen) {
+            DismissPictureZoom();
+        }
+
+        zoomWheelDelta = 0;
+        wheel += e.Delta;
         first = Math.Max(0, Math.Min(files.Length - CardCount, first - wheel / 120));
         wheel %= 120; hover = Hit(e.Location); PresentFrame();
     }
 
     protected override bool ProcessCmdKey(ref Message m, Keys keys) {
-        if (keys == Keys.Escape) Expand(false);
+        if (keys == Keys.Escape) {
+            if (pictureZoom != null && pictureZoom.IsOpen) {
+                DismissPictureZoom();
+                return true;
+            }
+            Expand(false);
+        }
         else if (keys == (Keys.Control | Keys.V)) {
             if ((m.Msg != WM_KEYDOWN && m.Msg != WM_SYSKEYDOWN) || (m.LParam.ToInt64() & 0x40000000L) == 0) {
                 Paste();

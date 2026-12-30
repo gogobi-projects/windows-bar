@@ -13,6 +13,9 @@ class Test {
     const int QS_ALLINPUT = 0x04FF;
     const int GWL_EXSTYLE = -20;
     const int WS_EX_LAYERED = 0x00080000;
+    const int WS_EX_TRANSPARENT = 0x00000020;
+    const int WS_EX_TOOLWINDOW = 0x00000080;
+    const int WS_EX_NOACTIVATE = 0x08000000;
     const int WM_NCHITTEST = 0x0084;
     const int HTTRANSPARENT = -1;
     const int HTCLIENT = 1;
@@ -54,13 +57,69 @@ class Test {
     }
 
     static Form f;
-    static Type t = Assembly.LoadFrom("FileBank.exe").GetType("Shelf");
+    static Assembly asm = Assembly.LoadFrom("FileBank.exe");
+    static Type t = asm.GetType("Shelf");
     static BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
 
     static object Run(string name, params object[] args) { return t.GetMethod(name, flags).Invoke(f, args); }
+    static object StaticRun(string name, params object[] args) { return t.GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public).Invoke(null, args); }
     static object Get(string name) { return t.GetField(name, flags).GetValue(f); }
     static void Set(string name, object value) { t.GetField(name, flags).SetValue(f, value); }
     static int Prop(string name) { return (int)t.GetProperty(name, flags).GetValue(f, null); }
+    static Form GetZoomForm() { return Get("pictureZoom") as Form; }
+    static object ZoomProp(Form z, string name) { return z.GetType().GetProperty(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public).GetValue(z, null); }
+    static void ZoomRun(Form z, string name, params object[] args) { z.GetType().GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public).Invoke(z, args); }
+
+    static bool SendCmdKey(Keys key) {
+        Message msg = Message.Create(f.Handle, 0x0100, (IntPtr)key, IntPtr.Zero);
+        object[] args = new object[] { msg, key };
+        return (bool)t.GetMethod("ProcessCmdKey", flags).Invoke(f, args);
+    }
+
+    static Rectangle LiveFormBounds(Form form) {
+        RECT r;
+        if (form == null || !form.IsHandleCreated || !GetWindowRect(form.Handle, out r))
+            return form == null ? Rectangle.Empty : form.Bounds;
+        return Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+    }
+
+    static void SnapZoomComposite(string name, Form zoomForm) {
+        Rectangle shelfLb = LiveBounds();
+        Rectangle zoomLb = LiveFormBounds(zoomForm);
+        Rectangle union = Rectangle.Union(shelfLb, zoomLb);
+        const int pad = 16;
+        int w = Math.Max(1, union.Width + pad * 2);
+        int h = Math.Max(1, union.Height + pad * 2);
+        using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb)) {
+            using (var g = Graphics.FromImage(bmp)) {
+                g.Clear(Color.FromArgb(24, 26, 32));
+                int sx = shelfLb.X - union.X + pad;
+                int sy = shelfLb.Y - union.Y + pad;
+                GraphicsState shelfState = g.Save();
+                g.TranslateTransform(sx, sy);
+                var rail = Get("railPath") as GraphicsPath;
+                if (rail != null) {
+                    using (var clipped = (GraphicsPath)rail.Clone()) {
+                        g.SetClip(clipped);
+                        Run("DrawShelf", g);
+                    }
+                } else {
+                    Run("DrawShelf", g);
+                }
+                g.Restore(shelfState);
+
+                if (zoomForm != null && zoomForm.Visible && !zoomLb.IsEmpty) {
+                    int zx = zoomLb.X - union.X + pad;
+                    int zy = zoomLb.Y - union.Y + pad;
+                    GraphicsState zoomState = g.Save();
+                    g.TranslateTransform(zx, zy);
+                    ZoomRun(zoomForm, "DrawPreviewContent", g, zoomLb.Width, zoomLb.Height);
+                    g.Restore(zoomState);
+                }
+            }
+            bmp.Save("work\\" + name + ".png");
+        }
+    }
 
     static bool AnimEnabled() {
         object anim = Get("animation");
@@ -583,6 +642,260 @@ class Test {
         // Saved settings stay strictly 3-line edge format (never "free")
         string[] savedLines = File.ReadAllLines(dockFile);
         Check(savedLines.Length == 3, "Saved dock.txt uses 3-line edge format (lines=" + savedLines.Length + ")");
+
+        // Picture thumbnail + multi-level inward zoom + dismissal + normal scrolling + Ctrl-drag text-only guard
+        f.Close();
+        string picRoot = Path.GetFullPath(@"work\pic" + Guid.NewGuid().ToString("N"));
+        string picSrcDir = Directory.CreateDirectory(Path.Combine(picRoot, "src")).FullName;
+        string testImgPath = Path.Combine(picSrcDir, "landscape-sample.png");
+        using (var img = new Bitmap(320, 180, PixelFormat.Format32bppArgb)) {
+            using (var g = Graphics.FromImage(img)) {
+                g.Clear(Color.FromArgb(20, 90, 180));
+                using (var b1 = new SolidBrush(Color.FromArgb(240, 180, 40)))
+                    g.FillRectangle(b1, 0, 0, 160, 90);
+                using (var b2 = new SolidBrush(Color.FromArgb(220, 70, 90)))
+                    g.FillRectangle(b2, 160, 90, 160, 90);
+                using (var b3 = new SolidBrush(Color.White))
+                    g.FillEllipse(b3, 120, 50, 80, 80);
+            }
+            img.Save(testImgPath, ImageFormat.Png);
+        }
+        string noteA = Path.Combine(picSrcDir, "alpha.txt");
+        string noteB = Path.Combine(picSrcDir, "bravo.txt");
+        string noteC = Path.Combine(picSrcDir, "charlie.txt");
+        string noteD = Path.Combine(picSrcDir, "delta.txt");
+        File.WriteAllText(noteA, "Alpha plain text");
+        File.WriteAllText(noteB, "Bravo plain text");
+        File.WriteAllText(noteC, "Charlie plain text");
+        File.WriteAllText(noteD, "Delta plain text");
+
+        Open(picRoot);
+        Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
+        var picDrop = new DragEventArgs(
+            new DataObject(DataFormats.FileDrop, new[] { noteA, testImgPath, noteB, noteC, noteD }),
+            0, 0, 0, DragDropEffects.Copy, DragDropEffects.None);
+        Run("OnDragEnter", picDrop);
+        Run("OnDragDrop", picDrop);
+        PumpUntil(() => ((FileSystemInfo[])Get("files")).Length == 5, 3000);
+        // Remove source copy after bank import to ensure shelf renders from its own disposable copy
+        try { File.Delete(testImgPath); } catch { }
+
+        Run("Expand", true);
+        PumpUntil(() => !AnimEnabled(), 500);
+        FileSystemInfo[] picFiles = (FileSystemInfo[])Get("files");
+        int imgIdx = Array.FindIndex(picFiles, x => x.Name.EndsWith(".png", StringComparison.OrdinalIgnoreCase));
+        Check(imgIdx >= 0 && (bool)StaticRun("IsPictureFile", picFiles[imgIdx]), "Picture file imported and recognized");
+        int txtIdx = Array.FindIndex(picFiles, x => x.Name.EndsWith(".txt", StringComparison.OrdinalIgnoreCase));
+        Check(txtIdx >= 0 && !(bool)StaticRun("IsPictureFile", picFiles[txtIdx]), "Text file is not a picture file");
+
+        // Ensure picture file is visible in a visible slot, and start at first=1 if needed so scroll-up would visibly change first
+        if (imgIdx > 2) {
+            Set("first", Math.Max(0, imgIdx - 1));
+            Run("PresentFrame");
+        } else if (imgIdx == 0 && picFiles.Length > 3) {
+            // Scroll down once then back or test from slot 0; test both!
+        }
+
+        // Wait for off-UI real thumbnail bitmap to populate cache for the picture item
+        PumpUntil(() => {
+            Bitmap cached = (Bitmap)Run("GetCachedIcon", picFiles[imgIdx]);
+            return cached != null && (cached.Width > 38 || cached.Height > 44 || cached.GetPixel(cached.Width / 2, cached.Height / 2).A > 0);
+        }, 2000);
+        Pump(150);
+
+        int imgSlot = imgIdx - (int)Get("first");
+        Rectangle imgCard = (Rectangle)Run("CardRect", imgSlot);
+        Point imgIconPt = new Point(imgCard.X + imgCard.Width / 2, imgCard.Y + 45);
+        Point imgLabelPt = new Point(imgCard.X + imgCard.Width / 2, imgCard.Y + 90);
+        Point imgMarginPt = new Point(imgCard.X + 6, imgCard.Y + 40);
+
+        // If another slot has a non-image, keep its icon point
+        int txtSlot = -1;
+        for (int s = 0; s < Prop("CardCount"); s++) {
+            int fIdx = (int)Get("first") + s;
+            if (fIdx != imgIdx) { txtSlot = s; break; }
+        }
+        Point nonImgIconPt = txtSlot >= 0
+            ? new Point(((Rectangle)Run("CardRect", txtSlot)).X + 62, ((Rectangle)Run("CardRect", txtSlot)).Y + 45)
+            : Point.Empty;
+
+        // 1) Normal scrolling when zooming is closed: downward wheel over picture icon scrolls shelf
+        int firstBefore = (int)Get("first");
+        Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, imgIconPt.X, imgIconPt.Y, -120));
+        int firstAfterDown = (int)Get("first");
+        Check(firstAfterDown == Math.Min(picFiles.Length - Prop("CardCount"), firstBefore + 1), "Wheel down when closed scrolls shelf normally (" + firstAfterDown + ")");
+        imgSlot = imgIdx - firstAfterDown;
+        if (imgSlot < 0 || imgSlot >= Prop("CardCount")) {
+            Set("first", Math.Max(0, imgIdx));
+            Run("PresentFrame");
+            imgSlot = imgIdx - (int)Get("first");
+        }
+        imgCard = (Rectangle)Run("CardRect", imgSlot);
+        imgIconPt = new Point(imgCard.X + imgCard.Width / 2, imgCard.Y + 45);
+        imgLabelPt = new Point(imgCard.X + imgCard.Width / 2, imgCard.Y + 90);
+        imgMarginPt = new Point(imgCard.X + 6, imgCard.Y + 40);
+
+        // 2) Wheel up over picture icon opens level 1 without scrolling shelf
+        int stableFirst = (int)Get("first");
+        Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, imgIconPt.X, imgIconPt.Y, 120));
+        Form pz = GetZoomForm();
+        Check(pz != null && (bool)ZoomProp(pz, "IsOpen") && (int)ZoomProp(pz, "Level") == 1, "Wheel up over picture icon opens zoom level 1");
+        PumpUntil(() => pz.Visible && !(bool)ZoomProp(pz, "IsAnimating"), 1500);
+        Check(pz.Visible && (int)Get("first") == stableFirst, "Level 1 preview visible and keeps pointer on original thumbnail");
+        Check(Form.ActiveForm == null && (GetWindowLong(pz.Handle, GWL_EXSTYLE) & (WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) == (WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT),
+            "Preview window is layered, transparent, and non-activating");
+
+        lb = LiveBounds();
+        Rectangle pz1 = LiveFormBounds(pz);
+        Check(a.Contains(pz1) && pz1.Right <= lb.Left, "Level 1 preview placed beside shelf on inward side within monitor (" + pz1 + ")");
+        double aspect1 = (double)(pz1.Width - 20) / Math.Max(1, pz1.Height - 20);
+        Check(Math.Abs(aspect1 - (320.0 / 180.0)) < 0.08, "Level 1 preview preserves aspect ratio (" + aspect1.ToString("F2") + ")");
+
+        // 3) Multiple zoom levels
+        Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, imgIconPt.X, imgIconPt.Y, 120));
+        Check((int)ZoomProp(pz, "Level") == 2 && (int)Get("first") == stableFirst, "Second wheel up reaches level 2 without scrolling");
+        PumpUntil(() => !(bool)ZoomProp(pz, "IsAnimating"), 1000);
+        Rectangle pz2 = LiveFormBounds(pz);
+        Check(pz2.Width > pz1.Width && pz2.Height > pz1.Height && a.Contains(pz2) && pz2.Right <= lb.Left,
+            "Level 2 preview enlarges inward within monitor (" + pz2 + ")");
+
+        Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, imgIconPt.X, imgIconPt.Y, 120));
+        Check((int)ZoomProp(pz, "Level") == 3, "Third wheel up reaches level 3");
+        PumpUntil(() => !(bool)ZoomProp(pz, "IsAnimating"), 1000);
+        Rectangle pz3 = LiveFormBounds(pz);
+        Check(pz3.Width > pz2.Width && pz3.Height > pz2.Height && a.Contains(pz3) && pz3.Right <= lb.Left,
+            "Level 3 preview enlarges further (" + pz3 + ")");
+        double aspect3 = (double)(pz3.Width - 20) / Math.Max(1, pz3.Height - 20);
+        Check(Math.Abs(aspect3 - (320.0 / 180.0)) < 0.08, "Level 3 preview preserves aspect ratio (" + aspect3.ToString("F2") + ")");
+
+        SnapZoomComposite("picture-zoom", pz);
+
+        // 4) Downward wheel reduces then dismisses without scrolling on the dismissing notch
+        Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, imgIconPt.X, imgIconPt.Y, -120));
+        Check((int)ZoomProp(pz, "Level") == 2 && (int)Get("first") == stableFirst, "Wheel down reduces level 3 -> 2");
+        PumpUntil(() => !(bool)ZoomProp(pz, "IsAnimating"), 1000);
+        Rectangle pzBack2 = LiveFormBounds(pz);
+        Check(pzBack2.Width < pz3.Width && pzBack2.Height < pz3.Height, "Reduced preview shrinks smoothly (" + pzBack2 + ")");
+
+        Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, imgIconPt.X, imgIconPt.Y, -120));
+        Check((int)ZoomProp(pz, "Level") == 1, "Wheel down reduces level 2 -> 1");
+        Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, imgIconPt.X, imgIconPt.Y, -120));
+        Check(!(bool)ZoomProp(pz, "IsOpen") && !pz.Visible && (int)Get("first") == stableFirst, "Wheel down at level 1 dismisses without scrolling");
+
+        // 5) Normal scrolling on labels, margins, non-images
+        Set("first", 1);
+        Run("PresentFrame");
+        imgSlot = imgIdx - 1;
+        if (imgSlot >= 0 && imgSlot < Prop("CardCount")) {
+            Rectangle rc = (Rectangle)Run("CardRect", imgSlot);
+            Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, rc.X + rc.Width / 2, rc.Y + 92, 120));
+            Check((int)Get("first") == 0 && !(bool)ZoomProp(pz, "IsOpen"), "Wheel up on card label scrolls normally without opening zoom");
+
+            Set("first", 1);
+            Run("PresentFrame");
+            rc = (Rectangle)Run("CardRect", imgIdx - 1);
+            Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, rc.X + 6, rc.Y + 40, 120));
+            Check((int)Get("first") == 0 && !(bool)ZoomProp(pz, "IsOpen"), "Wheel up on card margin scrolls normally without opening zoom");
+        }
+        for (int s = 0; s < Prop("CardCount"); s++) {
+            int fIdx = (int)Get("first") + s;
+            if (!((bool)StaticRun("IsPictureFile", picFiles[fIdx]))) {
+                Rectangle nrc = (Rectangle)Run("CardRect", s);
+                int beforeNonImg = (int)Get("first");
+                Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, nrc.X + nrc.Width / 2, nrc.Y + 45, -120));
+                Check((int)Get("first") == beforeNonImg + 1 && !(bool)ZoomProp(pz, "IsOpen"), "Wheel on non-image icon scrolls normally");
+                break;
+            }
+        }
+
+        // 6) Dismissal triggers: Esc, Leave, Collapse, Drag, plus Left-edge inward placement
+        Set("first", Math.Max(0, imgIdx));
+        Run("PresentFrame");
+        imgSlot = imgIdx - (int)Get("first");
+        imgCard = (Rectangle)Run("CardRect", imgSlot);
+        imgIconPt = new Point(imgCard.X + imgCard.Width / 2, imgCard.Y + 45);
+
+        Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, imgIconPt.X, imgIconPt.Y, 120));
+        PumpUntil(() => pz.Visible && !(bool)ZoomProp(pz, "IsAnimating"), 1500);
+        Check(SendCmdKey(Keys.Escape) && !(bool)ZoomProp(pz, "IsOpen") && !pz.Visible && (bool)Get("expanded"), "Esc closes zoom while leaving shelf open");
+
+        Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, imgIconPt.X, imgIconPt.Y, 120));
+        PumpUntil(() => pz.Visible && !(bool)ZoomProp(pz, "IsAnimating"), 1500);
+        Run("OnMouseLeave", EventArgs.Empty);
+        Check(!(bool)ZoomProp(pz, "IsOpen") && !pz.Visible, "Mouse leave closes zoom");
+
+        Run("Expand", true);
+        PumpUntil(() => !AnimEnabled(), 500);
+        Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, imgIconPt.X, imgIconPt.Y, 120));
+        PumpUntil(() => pz.Visible && !(bool)ZoomProp(pz, "IsAnimating"), 1500);
+        Run("Expand", false);
+        Check(!(bool)ZoomProp(pz, "IsOpen") && !pz.Visible, "Collapse closes zoom");
+        PumpUntil(() => !AnimEnabled(), 400);
+
+        Run("Expand", true);
+        PumpUntil(() => !AnimEnabled(), 500);
+        Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, imgIconPt.X, imgIconPt.Y, 120));
+        PumpUntil(() => pz.Visible && !(bool)ZoomProp(pz, "IsAnimating"), 1500);
+        Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, 4, 14, 0));
+        Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, 4, 28, 0));
+        Check(!(bool)ZoomProp(pz, "IsOpen") && !pz.Visible, "Drag closes zoom");
+        Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, 4, 28, 0));
+        PumpUntil(() => !AnimEnabled(), 400);
+
+        // Left-edge inward placement check
+        Run("MoveTo", new Point(a.Left, a.Top + a.Height / 2));
+        Run("Expand", true);
+        PumpUntil(() => !AnimEnabled(), 500);
+        imgCard = (Rectangle)Run("CardRect", imgIdx - (int)Get("first"));
+        imgIconPt = new Point(imgCard.X + imgCard.Width / 2, imgCard.Y + 45);
+        Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, imgIconPt.X, imgIconPt.Y, 120));
+        PumpUntil(() => pz.Visible && !(bool)ZoomProp(pz, "IsAnimating"), 1500);
+        lb = LiveBounds();
+        Rectangle pzLeft = LiveFormBounds(pz);
+        Check(a.Contains(pzLeft) && pzLeft.Left >= lb.Right, "Left-edge preview placed beside shelf on inward side (" + pzLeft + ")");
+        Run("Expand", false);
+        PumpUntil(() => !AnimEnabled(), 400);
+
+        // Ctrl-drag .txt text-only helper & OnQueryContinueDrag guard
+        Type dropType = asm.GetType("ConfirmedDropData");
+        MethodInfo createTextOnly = dropType.GetMethod("CreateTextOnly", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+        Check(createTextOnly != null, "ConfirmedDropData.CreateTextOnly exists");
+        var txtObj = createTextOnly.Invoke(null, new object[] { picFiles[txtIdx].FullName }) as DataObject;
+        Check(txtObj != null && txtObj.GetDataPresent(DataFormats.UnicodeText) && !txtObj.GetDataPresent(DataFormats.FileDrop),
+            "CreateTextOnly provides plain text without FileDrop");
+        var missingObj = createTextOnly.Invoke(null, new object[] { Path.Combine(picRoot, "missing.txt") }) as DataObject;
+        Check(missingObj == null, "CreateTextOnly returns null when unavailable");
+
+        // Ctrl+drag on unreadable/oversized .txt must cancel explicitly without falling back to FileDrop
+        string oversizedTxt = Path.Combine(picSrcDir, "oversized.txt");
+        File.WriteAllText(oversizedTxt, new string('A', (1024 * 1024) + 64));
+        MethodInfo createExportDragData = t.GetMethod("CreateExportDragData", BindingFlags.Static | BindingFlags.NonPublic);
+        object[] ctrlBlockedArgs = new object[] { new FileInfo(oversizedTxt), true, null, false, false };
+        object blockedResult = createExportDragData.Invoke(null, ctrlBlockedArgs);
+        Check(blockedResult == null && ctrlBlockedArgs[2] == null && !(bool)ctrlBlockedArgs[3] && (bool)ctrlBlockedArgs[4],
+            "Ctrl+drag on >1MiB .txt cancels explicitly with no FileDrop fallback");
+
+        object[] normalFallbackArgs = new object[] { new FileInfo(oversizedTxt), false, null, false, false };
+        object normalResult = createExportDragData.Invoke(null, normalFallbackArgs);
+        Check(normalResult is DataObject && normalFallbackArgs[2] != null && !(bool)normalFallbackArgs[3] && !(bool)normalFallbackArgs[4],
+            "Ordinary drag on >1MiB .txt still uses ConfirmedDropData file fallback");
+
+        object[] ctrlValidArgs = new object[] { picFiles[txtIdx], true, null, false, false };
+        object ctrlValidResult = createExportDragData.Invoke(null, ctrlValidArgs);
+        Check(ctrlValidResult is DataObject && ctrlValidArgs[2] == null && (bool)ctrlValidArgs[3] && !(bool)ctrlValidArgs[4],
+            "Ctrl+drag on valid .txt uses text-only DataObject");
+
+        int countBeforeGuard = ((FileSystemInfo[])Get("files")).Length;
+        Set("mode", Enum.Parse(t.GetNestedType("Mode", BindingFlags.NonPublic), "Export"));
+        Set("textOnlyExport", true);
+        Set("desktopDrop", false);
+        Set("lastDragEffect", DragDropEffects.Copy);
+        var qc = new QueryContinueDragEventArgs(0, false, DragAction.Drop);
+        Run("OnQueryContinueDrag", qc);
+        Check(!(bool)Get("desktopDrop") && qc.Action == DragAction.Drop && ((FileSystemInfo[])Get("files")).Length == countBeforeGuard,
+            "OnQueryContinueDrag text-only guard prevents Desktop copy and item removal");
+        Set("textOnlyExport", false);
+        Set("mode", Enum.Parse(t.GetNestedType("Mode", BindingFlags.NonPublic), "Idle"));
 
         f.Close();
     }
