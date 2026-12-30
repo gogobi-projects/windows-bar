@@ -338,6 +338,7 @@ sealed partial class Shelf : Form
     HotkeySlot pasteHotkey = new HotkeySlot(PasteHotkeyId, MOD_CONTROL | MOD_NOREPEAT, (uint)Keys.V);
     HotkeySlot deleteHotkey = new HotkeySlot(DeleteHotkeyId, MOD_NOREPEAT, (uint)Keys.Delete);
     internal Func<Point> cursorPositionProvider = null;
+    internal Func<MouseButtons> mouseButtonsProvider = null;
     bool suppressHotkeyUntilPointerActivity;
     bool menuClosedHooked;
     Task queue = Task.FromResult(0);
@@ -578,7 +579,7 @@ sealed partial class Shelf : Form
             PresentFrame();
         }
         if (expanded && !animation.Enabled && mode == Mode.Idle && !dropping && !modal && !menu.Visible &&
-            MouseButtons == MouseButtons.None && IsPointerOverVisibleShelf()) {
+            CurrentMouseButtons() == MouseButtons.None && IsPointerOverVisibleShelf()) {
             Point pt = ScreenToClientPoint(CurrentCursorPosition());
             int nextHover = Hit(pt);
             bool nextScrollHover = IsScrollInteractive && ScrollHitRect().Contains(pt);
@@ -645,6 +646,10 @@ sealed partial class Shelf : Form
 
     Point CurrentCursorPosition() {
         return cursorPositionProvider != null ? cursorPositionProvider() : Cursor.Position;
+    }
+
+    MouseButtons CurrentMouseButtons() {
+        return mouseButtonsProvider != null ? mouseButtonsProvider() : MouseButtons;
     }
 
     Point ScreenToClientPoint(Point screen) {
@@ -809,7 +814,7 @@ sealed partial class Shelf : Form
                 unchecked((short)((lp >> 16) & 0xFFFF)));
             if (ContainsShelfPoint(client)) {
                 EnsureMouseLeaveTracking();
-                if (mode == Mode.Idle && !dropping && !suppressHoverUntilCollapsed && MouseButtons == MouseButtons.None) {
+                if (mode == Mode.Idle && !dropping && !suppressHoverUntilCollapsed && CurrentMouseButtons() == MouseButtons.None) {
                     suppressHotkeyUntilPointerActivity = false;
                     pointerInside = true;
                     if (!expanded) Expand(true);
@@ -819,7 +824,7 @@ sealed partial class Shelf : Form
                 base.WndProc(ref m);
             } else {
                 bool prevSuppress = suppressMouseEnterExpand;
-                if (mode == Mode.Idle && MouseButtons == MouseButtons.None) {
+                if (mode == Mode.Idle && CurrentMouseButtons() == MouseButtons.None) {
                     suppressMouseEnterExpand = true;
                     ClearHoveredState();
                     if (Cursor != Cursors.Default) Cursor = Cursors.Default;
@@ -952,7 +957,7 @@ sealed partial class Shelf : Form
         Arrange();
         if (finished) {
             if (expanded && mode == Mode.Idle && !dropping && !modal && !menu.Visible &&
-                MouseButtons == MouseButtons.None && IsPointerOverVisibleShelf()) {
+                CurrentMouseButtons() == MouseButtons.None && IsPointerOverVisibleShelf()) {
                 Point client = ScreenToClientPoint(CurrentCursorPosition());
                 pointerInside = true;
                 leaveAtTicks = DeadlineTicks(LeaveCollapseDelayMs);
@@ -1727,7 +1732,7 @@ sealed partial class Shelf : Form
         base.OnMouseEnter(e);
         if (suppressMouseEnterExpand) return;
         if (IsHandleCreated && !IsDisposed) EnsureMouseLeaveTracking();
-        if (mode == Mode.Idle && !dropping && !suppressHoverUntilCollapsed && MouseButtons == MouseButtons.None) {
+        if (mode == Mode.Idle && !dropping && !suppressHoverUntilCollapsed && CurrentMouseButtons() == MouseButtons.None) {
             suppressHotkeyUntilPointerActivity = false;
             pointerInside = true;
             Expand(true);
@@ -2086,7 +2091,7 @@ sealed partial class Shelf : Form
         if (!Capture && mode == Mode.Scroll) {
             CancelScrollDrag(true);
             SyncHotkeys();
-        } else if (!Capture && MouseButtons != MouseButtons.None && mode != Mode.Export) {
+        } else if (!Capture && CurrentMouseButtons() != MouseButtons.None && mode != Mode.Export) {
             hasGrabOffset = false;
             mode = Mode.Idle;
         }
@@ -2472,7 +2477,7 @@ sealed partial class Shelf : Form
         Arrange();
         PresentFrame();
         if (mode == Mode.Idle && !dropping && !modal && !menu.Visible &&
-            MouseButtons == MouseButtons.None && IsPointerOverVisibleShelf()) {
+            CurrentMouseButtons() == MouseButtons.None && IsPointerOverVisibleShelf()) {
             pointerInside = true;
             Expand(true);
         }

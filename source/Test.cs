@@ -482,6 +482,7 @@ class Test {
 
     static void Open(string path) {
         f = (Form)Activator.CreateInstance(t, flags, null, new object[] { path }, null);
+        Set("mouseButtonsProvider", (Func<MouseButtons>)(() => MouseButtons.None));
         f.Show();
         Application.DoEvents();
     }
@@ -1269,6 +1270,8 @@ class Test {
 
             const int deleteHotkeyId = 0x4643;
             const int wmActivateApp = 0x001C;
+            const uint modControl = 0x0002;
+            const uint modNoRepeat = 0x4000;
             Point virtualCursor = Point.Empty;
             Set("cursorPositionProvider", (Func<Point>)(() => virtualCursor));
 
@@ -1280,23 +1283,30 @@ class Test {
                 probeWin.Show();
                 Application.DoEvents();
                 bool canOwnOsDeleteHotkey = TryProbeRegisterDeleteHotkey(probeWin.Handle);
+                bool canOwnOsPasteHotkey = TryProbeRegisterHotkey(probeWin.Handle, 0x7778, modControl | modNoRepeat, (uint)Keys.V);
 
                 // Hover card slot 1 without activation
                 Run("Expand", true);
                 PumpUntil(() => !AnimEnabled(), 500);
                 Run("Expand", true);
+                SetWindowPos(f.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 Rectangle card1 = (Rectangle)Run("CardRect", 1);
                 Point card1Client = new Point(card1.X + card1.Width / 2, card1.Y + card1.Height / 2);
                 lb = LiveBounds();
                 virtualCursor = new Point(lb.X + card1Client.X, lb.Y + card1Client.Y);
+                bool shelfUncoveredAtCursor = WindowAtScreen(virtualCursor) == f.Handle;
                 Run("OnMouseEnter", EventArgs.Empty);
                 Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, card1Client.X, card1Client.Y, 0));
                 Check(!f.ContainsFocus && (int)Get("hover") == 1, "Unactivated card 1 hovered");
-                if (canOwnOsDeleteHotkey) {
-                    Check(HotkeyRegistered("deleteHotkey") && HotkeyRegistered("pasteHotkey"),
-                        "Delete and Paste hotkeys registered on hovered visible card without activation");
+                if (shelfUncoveredAtCursor && canOwnOsDeleteHotkey) {
+                    Check(HotkeyRegistered("deleteHotkey"),
+                        "Delete hotkey registered on hovered visible card without activation");
                     Check(!TryProbeRegisterDeleteHotkey(probeWin.Handle),
                         "OS Delete hotkey actively held by unactivated shelf while hovering visible card");
+                }
+                if (shelfUncoveredAtCursor && canOwnOsPasteHotkey) {
+                    Check(HotkeyRegistered("pasteHotkey"),
+                        "Paste hotkey registered on hovered visible card without activation");
                 }
 
                 // Trigger unactivated WM_HOTKEY Delete: removes only hovered bank item, never original, no dialog
@@ -1352,7 +1362,8 @@ class Test {
                 Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, railPt.X, railPt.Y, 0));
                 Check((int)Get("hover") == -1 && !HotkeyRegistered("deleteHotkey"),
                     "Rail hover does not register Delete hotkey");
-                if (canOwnOsDeleteHotkey) Check(HotkeyRegistered("pasteHotkey"), "Rail hover still permits Paste hotkey");
+                if (WindowAtScreen(virtualCursor) == f.Handle && canOwnOsPasteHotkey)
+                    Check(HotkeyRegistered("pasteHotkey"), "Rail hover still permits Paste hotkey");
                 SendHotkeyMsg(deleteHotkeyId);
                 Check(!SendCmdKey(Keys.Delete) && ((FileSystemInfo[])Get("files")).Length == 2,
                     "Delete on rail does not remove items or interfere");
