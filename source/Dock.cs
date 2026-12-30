@@ -29,6 +29,7 @@ sealed partial class Shelf
     int lastStraightEdge = -1;
     double lastStraightU = double.NaN;
     bool lastArrangeMusic;
+    float lastArrangePulse = -1f;
     Rectangle compactMusicRect;
 
     double AreaWidth { get { return Math.Max(1.0, area.Width); } }
@@ -588,6 +589,19 @@ sealed partial class Shelf
         return path;
     }
 
+    Rectangle ComputeCompactMusicClientRect(int straightEdge, double straightU, float baseThickness, Rectangle bounds)
+    {
+        double maxLen = Math.Min(RailLength, Math.Min(AreaWidth, AreaHeight) * 1.5);
+        double tBase = Math.Min(baseThickness, Math.Min(AreaWidth, AreaHeight) * 0.45);
+        Rectangle screenCompact = EnclosingRect(
+            RailBoundsForEdge(straightEdge, straightU - maxLen * 0.5, straightU + maxLen * 0.5, tBase));
+        return new Rectangle(
+            screenCompact.X - bounds.X,
+            screenCompact.Y - bounds.Y,
+            screenCompact.Width,
+            screenCompact.Height);
+    }
+
     static Rectangle EnclosingRect(RectangleF rf)
     {
         const float eps = 0.001f;
@@ -605,17 +619,19 @@ sealed partial class Shelf
         int cards = Math.Max(0, Math.Min(3, CardCount));
         float clampedOpen = (float)Math.Max(0.0, Math.Min(1.0, openness));
         bool hasMusic = HasMusic;
+        float pulsePx = Math.Max(0f, pulseOffsetPx);
 
         if (railPath != null && lastArrangeArea == area && lastArrangeS == s &&
             lastArrangeCards == cards && lastArrangeEdge == edge && lastArrangeOpen == clampedOpen &&
-            lastArrangeMusic == hasMusic) {
+            lastArrangeMusic == hasMusic && lastArrangePulse == pulsePx) {
             return;
         }
 
         bool morphing = cards > 0 && clampedOpen > 0.001f;
-        float thickness = cards == 0
+        float baseThickness = cards == 0
             ? RailThickness + (EmptyRailThickness - RailThickness) * clampedOpen
             : RailThickness;
+        float thickness = baseThickness + pulsePx;
 
         GraphicsPath screenRail;
         GraphicsPath screenGrip = null;
@@ -629,6 +645,7 @@ sealed partial class Shelf
         if (!morphing) {
             if (railPath != null && cards == 0 && lastArrangeCards == 0 && lastArrangeArea == area &&
                 lastArrangeS == s && lastArrangeMusic == hasMusic && clampedOpen > 0f && clampedOpen < 1f &&
+                pulsePx == 0f && lastArrangePulse == 0f &&
                 Math.Abs(thickness - lastThickness) < 0.25f) {
                 lastArrangeOpen = clampedOpen;
                 return;
@@ -653,9 +670,12 @@ sealed partial class Shelf
                 lastArrangeEdge = edge;
                 lastArrangeOpen = clampedOpen;
                 lastArrangeMusic = hasMusic;
+                lastArrangePulse = pulsePx;
                 lastRailRect = nextBounds;
                 lastStraightU = straightU;
-                compactMusicRect = new Rectangle(0, 0, nextBounds.Width, nextBounds.Height);
+                compactMusicRect = (HasMusic && pulsePx > 0f)
+                    ? ComputeCompactMusicClientRect(straightEdge, straightU, baseThickness, nextBounds)
+                    : new Rectangle(0, 0, nextBounds.Width, nextBounds.Height);
                 if (!IsHandleCreated) {
                     if (dx != 0 || dy != 0)
                         Bounds = nextBounds;
@@ -666,7 +686,7 @@ sealed partial class Shelf
                 return;
             }
             screenRail = BuildRailScreenPath(s, RailLength, thickness);
-            screenGrip = BuildGripScreenPath(s, GripHalfLength, thickness * 0.5f);
+            screenGrip = BuildGripScreenPath(s, GripHalfLength, baseThickness * 0.5f);
             totalBounds = Rectangle.Intersect(EnclosingRect(screenRail.GetBounds()), area);
             if (totalBounds.IsEmpty) totalBounds = EnclosingRect(screenRail.GetBounds());
         } else {
@@ -684,6 +704,39 @@ sealed partial class Shelf
                     railBounds.Bottom + (expandedRect.Bottom - railBounds.Bottom) * clampedOpen);
             }
 
+            if (pulsePx > 0f) {
+                switch (edge) {
+                    case Edge.Left:
+                        morphedRect = RectangleF.FromLTRB(
+                            morphedRect.Left,
+                            morphedRect.Top,
+                            Math.Min(area.Right, morphedRect.Right + pulsePx),
+                            morphedRect.Bottom);
+                        break;
+                    case Edge.Right:
+                        morphedRect = RectangleF.FromLTRB(
+                            Math.Max(area.Left, morphedRect.Left - pulsePx),
+                            morphedRect.Top,
+                            morphedRect.Right,
+                            morphedRect.Bottom);
+                        break;
+                    case Edge.Top:
+                        morphedRect = RectangleF.FromLTRB(
+                            morphedRect.Left,
+                            morphedRect.Top,
+                            morphedRect.Right,
+                            Math.Min(area.Bottom, morphedRect.Bottom + pulsePx));
+                        break;
+                    default:
+                        morphedRect = RectangleF.FromLTRB(
+                            morphedRect.Left,
+                            Math.Max(area.Top, morphedRect.Top - pulsePx),
+                            morphedRect.Right,
+                            morphedRect.Bottom);
+                        break;
+                }
+            }
+
             totalBounds = Rectangle.Intersect(EnclosingRect(morphedRect), area);
             if (totalBounds.IsEmpty) totalBounds = EnclosingRect(morphedRect);
 
@@ -699,6 +752,7 @@ sealed partial class Shelf
             if (railPath != null && lastArrangeArea == area && lastArrangeCards == cards &&
                 lastArrangeEdge == edge && lastArrangeS == s && lastArrangeMusic == hasMusic &&
                 totalBounds == lastRailRect &&
+                pulsePx == 0f && lastArrangePulse == 0f &&
                 cornerIndex == lastCornerIndex && Math.Abs(armT - lastArmT) < 0.015f &&
                 !needGrip && gripPath == null && clampedOpen > 0.18f && clampedOpen < 1f) {
                 lastArrangeOpen = clampedOpen;
@@ -708,7 +762,7 @@ sealed partial class Shelf
             }
 
             screenRail = cornerIndex >= 0
-                ? BuildCornerMorphPath(morphedRect, cornerIndex, RailThickness, armT)
+                ? BuildCornerMorphPath(morphedRect, cornerIndex, RailThickness + pulsePx, armT)
                 : BuildEdgeFlushRoundedRect(morphedRect, area, RailThickness);
 
             if (needGrip) {
@@ -768,6 +822,7 @@ sealed partial class Shelf
         lastArrangeEdge = edge;
         lastArrangeOpen = clampedOpen;
         lastArrangeMusic = hasMusic;
+        lastArrangePulse = pulsePx;
         lastRailRect = actualBounds;
         lastThickness = thickness;
         lastArmT = armT;
@@ -775,7 +830,9 @@ sealed partial class Shelf
         if (!morphing && isStraight) {
             lastStraightEdge = straightEdge;
             lastStraightU = straightU;
-            compactMusicRect = clientBounds;
+            compactMusicRect = (HasMusic && pulsePx > 0f)
+                ? ComputeCompactMusicClientRect(straightEdge, straightU, baseThickness, actualBounds)
+                : clientBounds;
         } else {
             lastStraightEdge = -1;
             lastStraightU = double.NaN;
@@ -783,15 +840,7 @@ sealed partial class Shelf
             double morphStraightU;
             if (morphing && clampedOpen < 0.18f &&
                 TryGetStraightCollapsedEdge(s, RailThickness, out morphStraightEdge, out morphStraightU)) {
-                double maxLen = Math.Min(RailLength, Math.Min(AreaWidth, AreaHeight) * 1.5);
-                double tRail = Math.Min(RailThickness, Math.Min(AreaWidth, AreaHeight) * 0.45);
-                Rectangle screenCompact = EnclosingRect(
-                    RailBoundsForEdge(morphStraightEdge, morphStraightU - maxLen * 0.5, morphStraightU + maxLen * 0.5, tRail));
-                compactMusicRect = new Rectangle(
-                    screenCompact.X - actualBounds.X,
-                    screenCompact.Y - actualBounds.Y,
-                    screenCompact.Width,
-                    screenCompact.Height);
+                compactMusicRect = ComputeCompactMusicClientRect(morphStraightEdge, morphStraightU, RailThickness, actualBounds);
             } else {
                 compactMusicRect = Rectangle.Empty;
             }

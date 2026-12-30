@@ -76,6 +76,8 @@ class Test {
         public int RefreshUsageCount;
         bool hasShownOnce;
 
+        public event EventHandler UserMoved;
+
         public FakeUsageMonitorForm() {
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
@@ -88,6 +90,16 @@ class Test {
 
         public void RefreshUsage() {
             RefreshUsageCount++;
+        }
+
+        public void SimulateUserMove(Point location) {
+            Location = location;
+            Application.DoEvents();
+            EventHandler handler = UserMoved;
+            if (handler != null) {
+                handler(this, EventArgs.Empty);
+            }
+            Application.DoEvents();
         }
 
         protected override void OnVisibleChanged(EventArgs e) {
@@ -1554,6 +1566,7 @@ class Test {
         RunMusicSimulationTests(a);
         RunScrollbarTests(a);
         RunUsageMonitorTests(a);
+        RunUsageMonitorPositionTests(a);
         RunCompletionNotificationTests(a);
     }
 
@@ -2465,6 +2478,260 @@ class Test {
             Check(GetAny("chatPanel") == null && !BoolProp("ChatVisible"),
                 "Restarted Shelf starts with Usage monitor uncreated and hidden");
         } finally {
+            if (f != null && !f.IsDisposed) f.Close();
+        }
+    }
+
+    static void SendDisplayChangeMsg() {
+        Message msg = Message.Create(f.Handle, 0x007E, IntPtr.Zero, IntPtr.Zero);
+        t.GetMethod("WndProc", flags).Invoke(f, new object[] { msg });
+        Application.DoEvents();
+    }
+
+    static ToolStripItem FindContextMenuItem(ContextMenuStrip menuStrip, string textPart) {
+        if (menuStrip == null) return null;
+        foreach (ToolStripItem mi in menuStrip.Items) {
+            if (mi.Text != null && mi.Text.IndexOf(textPart, StringComparison.OrdinalIgnoreCase) >= 0) {
+                return mi;
+            }
+        }
+        return null;
+    }
+
+    static void RunUsageMonitorPositionTests(Rectangle a) {
+        string posRoot = Path.GetFullPath(@"work\usagepos" + Guid.NewGuid().ToString("N"));
+        string srcDir = Directory.CreateDirectory(Path.Combine(posRoot, "src")).FullName;
+        string txt1 = Path.Combine(srcDir, "alpha.txt");
+        File.WriteAllText(txt1, "Position test item");
+        string monitorSettingsPath = Path.Combine(posRoot, "monitor.txt");
+        string notifySettingsPath = Path.Combine(posRoot, "notifications.txt");
+
+        Rectangle secondScreen = new Rectangle(a.Right, a.Top, 800, 600);
+        Rectangle leftScreen = new Rectangle(a.Left - 800, a.Top, 800, 600);
+        Rectangle[] activeScreens = new[] { a, secondScreen };
+        var createdPanels = new List<FakeUsageMonitorForm>();
+        var createdWatchers = new List<FakeCodexCompletionWatcher>();
+
+        FieldInfo watcherFactoryField = t.GetField("codexWatcherFactory", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        watcherFactoryField.SetValue(null, (Func<Action, IDisposable>)(cb => {
+            var w = new FakeCodexCompletionWatcher(cb);
+            createdWatchers.Add(w);
+            return w;
+        }));
+
+        Func<Form> makePanelFactory = () => {
+            var form = new FakeUsageMonitorForm();
+            createdPanels.Add(form);
+            return form;
+        };
+        Func<Rectangle[]> makeScreensProvider = () => activeScreens;
+
+        try {
+            Open(posRoot);
+            SetAny("chatPanelFactory", makePanelFactory);
+            SetAny("screenWorkingAreasProvider", makeScreensProvider);
+
+            var drop = new DragEventArgs(
+                new DataObject(DataFormats.FileDrop, new[] { txt1 }),
+                0, 0, 0, DragDropEffects.Copy, DragDropEffects.None);
+            Run("OnDragEnter", drop);
+            Run("OnDragDrop", drop);
+            PumpUntil(() => ((FileSystemInfo[])Get("files")).Length == 1, 3000);
+            Dictionary<string, string> expectedBank = SnapshotBankContents();
+            Check(expectedBank.Count == 1, "Position test bank holds 1 item");
+
+            // 1) Default near shelf until moved
+            Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
+            RunAny("ToggleChat");
+            Application.DoEvents();
+            FakeUsageMonitorForm panel = (FakeUsageMonitorForm)GetAny("chatPanel");
+            Check(!File.Exists(monitorSettingsPath), "monitor.txt absent before user moves monitor");
+            Rectangle defaultRightBounds = LiveFormBounds(panel);
+            Check(a.Contains(defaultRightBounds) && defaultRightBounds.Right < LiveBounds().Left,
+                "Default Usage monitor anchors left of right-docked shelf (" + defaultRightBounds + ")");
+
+            Run("MoveTo", new Point(a.Left, a.Top + a.Height / 2));
+            Application.DoEvents();
+            Rectangle defaultLeftBounds = LiveFormBounds(panel);
+            Check(LiveBounds().Left == a.Left && defaultLeftBounds.Left > LiveBounds().Right,
+                "Unmoved Usage monitor re-anchors when shelf moves to left edge (" + defaultLeftBounds + ")");
+
+            Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
+            Application.DoEvents();
+            Run("MenuAt", new Point(4, 4), -1);
+            Application.DoEvents();
+            var menuStrip = (ContextMenuStrip)Get("menu");
+            Check(FindContextMenuItem(menuStrip, "Reset monitor placement") == null,
+                "Reset monitor placement hidden before custom placement");
+            menuStrip.Close();
+            Application.DoEvents();
+
+            // 2) Moving monitor onto active completion bubble updates bubble avoidance and saves setting adjacent to notifications.txt
+            FakeCodexCompletionWatcher watcher = createdWatchers[0];
+            watcher.FireFromBackgroundThread();
+            PumpUntil(() => {
+                Form b = GetBubbleForm();
+                return b != null && b.Visible && (double)BubbleProp(b, "CurrentAlpha") > 200.0;
+            }, 800);
+            Form bubble = GetBubbleForm();
+            Rectangle bubbleBeforeMove = LiveFormBounds(bubble);
+            Point overlapLoc = new Point(
+                Math.Max(a.Left, Math.Min(a.Right - 342, bubbleBeforeMove.X - 24)),
+                Math.Max(a.Top, Math.Min(a.Bottom - 230, bubbleBeforeMove.Y - 24)));
+            panel.SimulateUserMove(overlapLoc);
+
+            Rectangle bubbleAfterMove = LiveFormBounds(bubble);
+            Rectangle monitorAfterMove = LiveFormBounds(panel);
+            Check(monitorAfterMove.Location == overlapLoc, "UserMoved preserves custom location on primary screen");
+            Check(a.Contains(bubbleAfterMove) && !bubbleAfterMove.IntersectsWith(monitorAfterMove),
+                "Active completion bubble moves to avoid dragged Usage monitor (" + bubbleAfterMove + ")");
+            Check(File.Exists(monitorSettingsPath) && Path.GetDirectoryName(monitorSettingsPath) == Path.GetDirectoryName(notifySettingsPath),
+                "Monitor location persisted adjacent to notifications.txt");
+            VerifyBankContentsUnchanged(expectedBank, "After saving custom monitor location");
+
+            // 3) Custom location across secondary screen preserved across hover, notifications, shelf move, display updates, reopen & restart
+            Point customSecondLoc = new Point(secondScreen.Left + 90, secondScreen.Top + 70);
+            panel.SimulateUserMove(customSecondLoc);
+            Check(LiveFormBounds(panel).Location == customSecondLoc && secondScreen.Contains(LiveFormBounds(panel)),
+                "Usage monitor preserved on secondary screen (" + LiveFormBounds(panel) + ")");
+
+            // Hover & Expand attempt must not reanchor custom monitor
+            Run("OnMouseEnter", EventArgs.Empty);
+            Run("Expand", true);
+            Pump(60);
+            Check(LiveFormBounds(panel).Location == customSecondLoc && !(bool)Get("expanded"),
+                "Hover/expand does not reanchor custom Usage monitor and keeps shelf collapsed");
+
+            // Notifications must not reanchor custom monitor
+            watcher.FireFromBackgroundThread();
+            PumpUntil(() => bubble.Visible, 500);
+            Check(LiveFormBounds(panel).Location == customSecondLoc,
+                "Codex notification does not reanchor custom Usage monitor");
+
+            // Moving FileBank bar across all 4 edges keeps bar edge-docked and monitor at customSecondLoc
+            Point[] edgeMoves = {
+                new Point(a.Left, a.Top + a.Height / 2),
+                new Point(a.Left + a.Width / 2, a.Top),
+                new Point(a.Left + a.Width / 2, a.Bottom - 1),
+                new Point(a.Right - 1, a.Top + a.Height / 2)
+            };
+            for (int e = 0; e < edgeMoves.Length; e++) {
+                Run("MoveTo", edgeMoves[e]);
+                Application.DoEvents();
+                Rectangle barRect = LiveBounds();
+                bool docked =
+                    (e == 0 && barRect.Left == a.Left) ||
+                    (e == 1 && barRect.Top == a.Top) ||
+                    (e == 2 && barRect.Bottom == a.Bottom) ||
+                    (e == 3 && barRect.Right == a.Right);
+                Check(docked && LiveFormBounds(panel).Location == customSecondLoc,
+                    "FileBank bar stays edge-docked (" + barRect + ") while custom monitor stays at " + customSecondLoc);
+            }
+
+            // Display update while secondary screen still connected preserves custom location
+            SendDisplayChangeMsg();
+            Check(LiveFormBounds(panel).Location == customSecondLoc,
+                "Display update with connected secondary screen preserves custom monitor location");
+
+            // Reopen preserves custom location
+            RunAny("ToggleChat");
+            Application.DoEvents();
+            Check(!BoolProp("ChatVisible"), "Monitor hidden before reopen check");
+            RunAny("ToggleChat");
+            Application.DoEvents();
+            Check(BoolProp("ChatVisible") && LiveFormBounds(panel).Location == customSecondLoc,
+                "Reopening Usage monitor preserves custom secondary screen location");
+
+            // Restart preserves custom location
+            f.Close();
+            Open(posRoot);
+            SetAny("chatPanelFactory", makePanelFactory);
+            SetAny("screenWorkingAreasProvider", makeScreensProvider);
+            RunAny("ToggleChat");
+            Application.DoEvents();
+            panel = (FakeUsageMonitorForm)GetAny("chatPanel");
+            Check(BoolProp("ChatVisible") && LiveFormBounds(panel).Location == customSecondLoc,
+                "Restarting Shelf preserves custom secondary screen location");
+
+            // 4) Disconnected display clamps custom location onto remaining screen on display update, reopen, and restart
+            activeScreens = new[] { a };
+            SendDisplayChangeMsg();
+            Rectangle clampedLive = LiveFormBounds(panel);
+            Check(a.Contains(clampedLive) && clampedLive.Size == new Size(342, 230),
+                "Disconnecting secondary screen clamps visible monitor inside primary screen (" + clampedLive + ")");
+
+            RunAny("ToggleChat");
+            Application.DoEvents();
+            RunAny("ToggleChat");
+            Application.DoEvents();
+            Check(a.Contains(LiveFormBounds(panel)),
+                "Reopening with disconnected secondary screen clamps monitor inside primary screen");
+
+            f.Close();
+            Open(posRoot);
+            SetAny("chatPanelFactory", makePanelFactory);
+            SetAny("screenWorkingAreasProvider", makeScreensProvider);
+            RunAny("ToggleChat");
+            Application.DoEvents();
+            panel = (FakeUsageMonitorForm)GetAny("chatPanel");
+            Check(a.Contains(LiveFormBounds(panel)),
+                "Restarting with disconnected secondary screen clamps monitor inside primary screen");
+
+            // Reconnecting secondary screen restores saved multi-monitor location
+            activeScreens = new[] { a, secondScreen };
+            SendDisplayChangeMsg();
+            Check(LiveFormBounds(panel).Location == customSecondLoc,
+                "Reconnecting secondary screen restores saved custom location");
+
+            // Negative-coordinate screen (monitor left of primary) persists across restart and clamps when disconnected
+            activeScreens = new[] { a, leftScreen };
+            Point customLeftLoc = new Point(leftScreen.Left + 60, leftScreen.Top + 40);
+            panel.SimulateUserMove(customLeftLoc);
+            f.Close();
+            Open(posRoot);
+            SetAny("chatPanelFactory", makePanelFactory);
+            SetAny("screenWorkingAreasProvider", makeScreensProvider);
+            RunAny("ToggleChat");
+            Application.DoEvents();
+            panel = (FakeUsageMonitorForm)GetAny("chatPanel");
+            Check(LiveFormBounds(panel).Location == customLeftLoc,
+                "Negative-coordinate screen location preserved across restart (" + LiveFormBounds(panel) + ")");
+
+            activeScreens = new[] { a };
+            SendDisplayChangeMsg();
+            Check(a.Contains(LiveFormBounds(panel)),
+                "Disconnecting negative-coordinate screen clamps monitor into primary screen");
+
+            // 5) Right-click menu reset monitor placement restores default shelf-anchored placement
+            Run("MenuAt", new Point(4, 4), -1);
+            Application.DoEvents();
+            menuStrip = (ContextMenuStrip)Get("menu");
+            ToolStripItem resetItem = FindContextMenuItem(menuStrip, "Reset monitor placement");
+            Check(resetItem != null, "Context menu includes Reset monitor placement when custom location set");
+            resetItem.PerformClick();
+            Application.DoEvents();
+
+            Rectangle resetBounds = LiveFormBounds(panel);
+            Check(!File.Exists(monitorSettingsPath), "Reset monitor placement removes monitor.txt");
+            Check(a.Contains(resetBounds) && resetBounds.Right < LiveBounds().Left,
+                "Reset monitor placement snaps visible monitor back near shelf (" + resetBounds + ")");
+
+            Run("MoveTo", new Point(a.Left, a.Top + a.Height / 2));
+            Application.DoEvents();
+            Check(LiveFormBounds(panel).Left > LiveBounds().Right,
+                "After reset, Usage monitor follows shelf again");
+
+            Run("MenuAt", new Point(4, 4), -1);
+            Application.DoEvents();
+            menuStrip = (ContextMenuStrip)Get("menu");
+            Check(FindContextMenuItem(menuStrip, "Reset monitor placement") == null,
+                "Reset monitor placement hidden again after reset");
+            menuStrip.Close();
+            Application.DoEvents();
+
+            VerifyBankContentsUnchanged(expectedBank, "End of Usage monitor position tests");
+        } finally {
+            watcherFactoryField.SetValue(null, null);
             if (f != null && !f.IsDisposed) f.Close();
         }
     }

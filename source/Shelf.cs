@@ -40,6 +40,8 @@ sealed partial class Shelf : Form
     const double ExpandDurationMs = 300.0;
     const double CloseDurationMs = 150.0;
     const double DragShrinkDurationMs = 210.0;
+    const double PulseDurationMs = 180.0;
+    const float PulseMaxOffsetPx = 4f;
     const int HoverPollIntervalMs = 20;
     const int LeaveCollapseDelayMs = 50;
     const int DragLeaveDelayMs = 260;
@@ -307,7 +309,10 @@ sealed partial class Shelf : Form
     readonly Timer musicTimer = new Timer { Interval = CompactMusicTimerMs };
     readonly AnimationClock animation;
     readonly Stopwatch motion = new Stopwatch();
+    readonly Stopwatch pulseMotion = new Stopwatch();
     double openness, origin, animDurationMs = ExpandDurationMs;
+    bool transitionActive, pulseActive;
+    float pulseOriginPx, pulseOffsetPx;
     Edge grabEdge;
     double grabOffset, grabStartCoord;
     bool hasGrabOffset;
@@ -361,10 +366,15 @@ sealed partial class Shelf : Form
     CompletionBubble completionBubble;
     bool codexNotificationsEnabled = true;
     readonly string notificationSettings;
+    readonly string monitorSettings;
     int codexCompletionQueued;
     internal Func<Form> chatPanelFactory = null;
+    internal Func<Rectangle[]> screenWorkingAreasProvider = null;
     internal Form chatPanel;
     Form wiredChatPanel;
+    Point? customMonitorLocation;
+    System.Reflection.EventInfo wiredUserMovedEvent;
+    Delegate wiredUserMovedHandler;
     bool closingChatPanelOnExit;
     bool positioningChatPanel;
     bool handledDoubleClickInMouseDown;
@@ -439,6 +449,8 @@ sealed partial class Shelf : Form
         Directory.CreateDirectory(root);
         settings = Path.Combine(root, "dock.txt");
         notificationSettings = Path.Combine(root, "notifications.txt");
+        monitorSettings = Path.Combine(root, "monitor.txt");
+        customMonitorLocation = LoadCustomMonitorLocation(monitorSettings);
         bank = new Bank(Path.Combine(root, "Files"));
         files = bank.Load();
         if (File.Exists(notificationSettings)) {
@@ -537,11 +549,7 @@ sealed partial class Shelf : Form
         if (chatPanel != null) {
             var cp = chatPanel;
             chatPanel = null;
-            if (wiredChatPanel == cp) {
-                cp.VisibleChanged -= OnChatPanelVisibleChanged;
-                cp.Disposed -= OnChatPanelDisposed;
-                wiredChatPanel = null;
-            }
+            UnwireChatPanel(cp);
             if (!cp.IsDisposed) {
                 cp.Dispose();
             }
@@ -1014,8 +1022,9 @@ sealed partial class Shelf : Form
             DismissPictureZoom();
             area = nextArea;
             Arrange();
-            if (ChatVisible) PositionChatPanel();
         }
+        if (ChatVisible) PositionChatPanel();
+        UpdateCompletionBubblePosition();
     }
 
     static double EaseExpand(double t) {
@@ -1045,6 +1054,46 @@ sealed partial class Shelf : Form
         return t * t * (3.0 - 2.0 * t);
     }
 
+    static float EvaluatePulseOffset(double t, float originPx) {
+        if (t <= 0.0) return originPx;
+        if (t >= 1.0) return 0f;
+        const double attackFraction = 0.38;
+        if (t < attackFraction) {
+            double u = t / attackFraction;
+            double inv = 1.0 - u;
+            double easedOut = 1.0 - inv * inv * inv;
+            return originPx + (PulseMaxOffsetPx - originPx) * (float)easedOut;
+        }
+        double r = (t - attackFraction) / (1.0 - attackFraction);
+        double smoothReturn = 1.0 - (r * r * (3.0 - 2.0 * r));
+        return PulseMaxOffsetPx * (float)smoothReturn;
+    }
+
+    void SyncAnimationClock() {
+        if (transitionActive || pulseActive) animation.Start();
+        else animation.Stop();
+    }
+
+    void StartPulse() {
+        pulseOriginPx = pulseOffsetPx;
+        pulseActive = true;
+        pulseMotion.Restart();
+        SyncAnimationClock();
+        SyncMusicTimer();
+    }
+
+    void CancelPulse(bool repaint) {
+        bool hadPulse = pulseActive || pulseOffsetPx > 0f;
+        pulseActive = false;
+        pulseOffsetPx = 0f;
+        pulseOriginPx = 0f;
+        pulseMotion.Stop();
+        SyncAnimationClock();
+        if (repaint && hadPulse) {
+            Arrange();
+        }
+    }
+
     void StartTransition(bool show, double fullDurationMs) {
         if (show) suppressHoverUntilCollapsed = false;
         else DismissPictureZoom();
@@ -1058,31 +1107,49 @@ sealed partial class Shelf : Form
         if (distance < 1e-6) {
             openness = target;
             if (!show) suppressHoverUntilCollapsed = false;
-            animation.Stop();
+            transitionActive = false;
             motion.Stop();
+            SyncAnimationClock();
             Arrange();
             return;
         }
         animDurationMs = Math.Max(16.0, fullDurationMs * distance);
+        transitionActive = true;
         motion.Restart();
-        animation.Start();
+        SyncAnimationClock();
         SyncMusicTimer();
     }
 
     void OnAnimationTick() {
-        double target = expanded ? 1.0 : 0.0;
-        double elapsed = Math.Min(1.0, motion.Elapsed.TotalMilliseconds / animDurationMs);
-        double eased = expanded ? EaseExpand(elapsed) : EaseClose(elapsed);
-        openness = origin + (target - origin) * eased;
-        bool finished = elapsed >= 1.0;
-        if (finished) {
-            animation.Stop();
-            motion.Stop();
-            openness = target;
-            if (!expanded) suppressHoverUntilCollapsed = false;
+        bool transitionFinished = false;
+        if (transitionActive) {
+            double target = expanded ? 1.0 : 0.0;
+            double elapsed = Math.Min(1.0, motion.Elapsed.TotalMilliseconds / animDurationMs);
+            double eased = expanded ? EaseExpand(elapsed) : EaseClose(elapsed);
+            openness = origin + (target - origin) * eased;
+            if (elapsed >= 1.0) {
+                transitionActive = false;
+                transitionFinished = true;
+                motion.Stop();
+                openness = target;
+                if (!expanded) suppressHoverUntilCollapsed = false;
+            }
         }
+        bool pulseFinished = false;
+        if (pulseActive) {
+            double pElapsed = Math.Min(1.0, pulseMotion.Elapsed.TotalMilliseconds / PulseDurationMs);
+            pulseOffsetPx = EvaluatePulseOffset(pElapsed, pulseOriginPx);
+            if (pElapsed >= 1.0) {
+                pulseActive = false;
+                pulseFinished = true;
+                pulseOffsetPx = 0f;
+                pulseOriginPx = 0f;
+                pulseMotion.Stop();
+            }
+        }
+        SyncAnimationClock();
         Arrange();
-        if (finished) {
+        if (!transitionActive && !pulseActive && (transitionFinished || pulseFinished)) {
             if (expanded && mode == Mode.Idle && !dropping && !modal && !menu.Visible &&
                 CurrentMouseButtons() == MouseButtons.None && IsPointerOverVisibleShelf()) {
                 Point client = ScreenToClientPoint(CurrentCursorPosition());
@@ -1763,6 +1830,9 @@ sealed partial class Shelf : Form
             menu.Items.Add(restoreMenu);
         }
         menu.Items.Add(ChatVisible ? "Hide Usage monitor" : "Usage monitor", null, (s, e) => ToggleChat());
+        if (customMonitorLocation.HasValue) {
+            menu.Items.Add("Reset monitor placement", null, (s, e) => ResetMonitorPlacement());
+        }
         var notifyItem = new ToolStripMenuItem("Codex notifications");
         notifyItem.Checked = codexNotificationsEnabled;
         notifyItem.Click += (s, e) => SetCodexNotificationsEnabled(!codexNotificationsEnabled);
@@ -1982,6 +2052,18 @@ sealed partial class Shelf : Form
         if (Cursor != Cursors.Default) Cursor = Cursors.Default;
     }
 
+    bool IsPointInMusicCardSlot(Point location) {
+        return HasMusic && CardCount > 0 && openness >= 0.18 &&
+            !RailHit(location) && body.Contains(location) && CardRect(0).Contains(location);
+    }
+
+    bool ShouldPulseOnHandlePress(Point location) {
+        if (!ContainsShelfPoint(location)) return false;
+        if (IsPointInAnyFileCardSlot(location)) return false;
+        if (IsPointInMusicCardSlot(location)) return false;
+        return true;
+    }
+
     protected override void OnMouseDown(MouseEventArgs e) {
         base.OnMouseDown(e);
         Activate(); Focus();
@@ -1998,7 +2080,7 @@ sealed partial class Shelf : Form
             if (HandleScrollMouseDown(e.Location)) return;
         }
         hoverScrollbar = false;
-        if (expanded && !animation.Enabled && !RailHit(e.Location) && HasMusic && body.Contains(e.Location)) {
+        if (expanded && !transitionActive && !RailHit(e.Location) && HasMusic && body.Contains(e.Location)) {
             Rectangle musicRect = CardRect(0);
             if (musicRect.Contains(e.Location) && TryHandleMusicClick(e.Location, musicRect)) {
                 if (isDoubleClick) {
@@ -2032,6 +2114,9 @@ sealed partial class Shelf : Form
         }
         if (!expanded || animation.Enabled || RailHit(e.Location) || i < 0) {
             BeginHandleGrab(start);
+            if (!isDoubleClick && ShouldPulseOnHandlePress(e.Location)) {
+                StartPulse();
+            }
         } else {
             selected = i; pressed = files[i]; mode = Mode.File; PresentFrame();
         }
@@ -2086,6 +2171,7 @@ sealed partial class Shelf : Form
         if (Math.Abs(start.X - pt.X) + Math.Abs(start.Y - pt.Y) > 6 && e.Button == MouseButtons.Left) {
             if (mode == Mode.Handle) {
                 DismissPictureZoom();
+                CancelPulse(false);
                 mode = Mode.Moving;
                 timer.Stop();
                 if (expanded || openness > 0.0001 || animation.Enabled) {
@@ -2462,6 +2548,20 @@ sealed partial class Shelf : Form
         return true;
     }
 
+    void UnwireChatPanel(Form panel) {
+        if (panel == null || wiredChatPanel != panel) return;
+        panel.VisibleChanged -= OnChatPanelVisibleChanged;
+        panel.LocationChanged -= OnChatPanelLocationChanged;
+        panel.Disposed -= OnChatPanelDisposed;
+        if (wiredUserMovedEvent != null && wiredUserMovedHandler != null) {
+            try { wiredUserMovedEvent.RemoveEventHandler(panel, wiredUserMovedHandler); }
+            catch (Exception) { }
+        }
+        wiredUserMovedEvent = null;
+        wiredUserMovedHandler = null;
+        wiredChatPanel = null;
+    }
+
     Form EnsureChatPanel() {
         if (uiResourcesDisposed || IsDisposed || Disposing) return null;
         if (chatPanel == null || chatPanel.IsDisposed) {
@@ -2470,15 +2570,134 @@ sealed partial class Shelf : Form
             chatPanel = panel;
         }
         if (wiredChatPanel != chatPanel) {
-            if (wiredChatPanel != null) {
-                wiredChatPanel.VisibleChanged -= OnChatPanelVisibleChanged;
-                wiredChatPanel.Disposed -= OnChatPanelDisposed;
-            }
+            UnwireChatPanel(wiredChatPanel);
             wiredChatPanel = chatPanel;
             wiredChatPanel.VisibleChanged += OnChatPanelVisibleChanged;
+            wiredChatPanel.LocationChanged += OnChatPanelLocationChanged;
             wiredChatPanel.Disposed += OnChatPanelDisposed;
+            var movedEvent = wiredChatPanel.GetType().GetEvent(
+                "UserMoved",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+            if (movedEvent != null && movedEvent.EventHandlerType == typeof(EventHandler)) {
+                EventHandler handler = OnChatPanelUserMoved;
+                movedEvent.AddEventHandler(wiredChatPanel, handler);
+                wiredUserMovedEvent = movedEvent;
+                wiredUserMovedHandler = handler;
+            }
         }
         return chatPanel;
+    }
+
+    Rectangle[] GetScreenWorkingAreas() {
+        if (screenWorkingAreasProvider != null) {
+            Rectangle[] provided = screenWorkingAreasProvider();
+            if (provided != null && provided.Length > 0) return provided;
+        }
+        Screen[] allScreens = Screen.AllScreens;
+        if (allScreens == null || allScreens.Length == 0) {
+            return new[] { area };
+        }
+        var areas = new Rectangle[allScreens.Length];
+        for (int i = 0; i < allScreens.Length; i++) {
+            areas[i] = allScreens[i].WorkingArea;
+        }
+        return areas;
+    }
+
+    static Point? LoadCustomMonitorLocation(string path) {
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+        try {
+            string[] lines = File.ReadAllLines(path);
+            int x, y;
+            if (lines.Length >= 2 &&
+                int.TryParse(lines[0].Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out x) &&
+                int.TryParse(lines[1].Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out y)) {
+                return new Point(x, y);
+            }
+        } catch (Exception) {
+        }
+        return null;
+    }
+
+    void SaveCustomMonitorLocation(Point location) {
+        customMonitorLocation = location;
+        try {
+            File.WriteAllLines(monitorSettings, new[] {
+                location.X.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                location.Y.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            });
+        } catch (Exception) {
+        }
+    }
+
+    void ResetMonitorPlacement() {
+        customMonitorLocation = null;
+        try {
+            if (File.Exists(monitorSettings)) {
+                File.Delete(monitorSettings);
+            }
+        } catch (Exception) {
+        }
+        if (ChatVisible) {
+            PositionChatPanel();
+            UpdateCompletionBubblePosition();
+        }
+    }
+
+    static Size GetChatPanelSize(Form panel) {
+        if (panel != null && !panel.IsDisposed && panel.Width > 0 && panel.Height > 0) {
+            return panel.Size;
+        }
+        return new Size(ChatPanelWidth, ChatPanelHeight);
+    }
+
+    static Rectangle ClampMonitorBoundsToScreens(Rectangle desired, Rectangle[] screens, Rectangle fallbackArea) {
+        if (screens == null || screens.Length == 0) {
+            screens = new[] { fallbackArea };
+        }
+        Rectangle best = Rectangle.Empty;
+        long bestArea = -1;
+        for (int i = 0; i < screens.Length; i++) {
+            Rectangle s = screens[i];
+            if (s.Width <= 0 || s.Height <= 0) continue;
+            if (s.Contains(desired)) return desired;
+            Rectangle inter = Rectangle.Intersect(desired, s);
+            if (!inter.IsEmpty) {
+                long areaPx = (long)inter.Width * inter.Height;
+                if (areaPx > bestArea) {
+                    bestArea = areaPx;
+                    best = s;
+                }
+            }
+        }
+        if (best.IsEmpty) {
+            long bestDistSq = long.MaxValue;
+            for (int i = 0; i < screens.Length; i++) {
+                Rectangle s = screens[i];
+                if (s.Width <= 0 || s.Height <= 0) continue;
+                long dx = 0;
+                if (desired.Right < s.Left) dx = (long)s.Left - desired.Right;
+                else if (desired.Left > s.Right) dx = (long)desired.Left - s.Right;
+                long dy = 0;
+                if (desired.Bottom < s.Top) dy = (long)s.Top - desired.Bottom;
+                else if (desired.Top > s.Bottom) dy = (long)desired.Top - s.Bottom;
+                long distSq = dx * dx + dy * dy;
+                if (distSq < bestDistSq || (distSq == bestDistSq && s == fallbackArea)) {
+                    bestDistSq = distSq;
+                    best = s;
+                }
+            }
+        }
+        if (best.IsEmpty) best = fallbackArea;
+        int w = Math.Min(desired.Width, Math.Max(1, best.Width));
+        int h = Math.Min(desired.Height, Math.Max(1, best.Height));
+        int minX = best.Left;
+        int maxX = Math.Max(minX, best.Right - w);
+        int minY = best.Top;
+        int maxY = Math.Max(minY, best.Bottom - h);
+        int x = Math.Max(minX, Math.Min(maxX, desired.X));
+        int y = Math.Max(minY, Math.Min(maxY, desired.Y));
+        return new Rectangle(x, y, w, h);
     }
 
     Rectangle ComputeCollapsedRailScreenBounds() {
@@ -2491,7 +2710,7 @@ sealed partial class Shelf : Form
         return r;
     }
 
-    Rectangle ComputeChatPanelBounds() {
+    Rectangle ComputeDefaultChatPanelBounds() {
         Rectangle rail = ComputeCollapsedRailScreenBounds();
         int w = Math.Min(ChatPanelWidth, Math.Max(1, area.Width));
         int h = Math.Min(ChatPanelHeight, Math.Max(1, area.Height));
@@ -2525,16 +2744,30 @@ sealed partial class Shelf : Form
         return new Rectangle(x, y, w, h);
     }
 
+    Rectangle ComputeChatPanelBounds() {
+        if (customMonitorLocation.HasValue) {
+            Size panelSize = GetChatPanelSize(chatPanel);
+            Rectangle desired = new Rectangle(customMonitorLocation.Value, panelSize);
+            return ClampMonitorBoundsToScreens(desired, GetScreenWorkingAreas(), area);
+        }
+        return ComputeDefaultChatPanelBounds();
+    }
+
     void PositionChatPanel() {
         if (chatPanel == null || chatPanel.IsDisposed || positioningChatPanel) return;
+        bool moved = false;
         positioningChatPanel = true;
         try {
             Rectangle targetBounds = ComputeChatPanelBounds();
             if (chatPanel.Bounds != targetBounds) {
                 chatPanel.Bounds = targetBounds;
+                moved = true;
             }
         } finally {
             positioningChatPanel = false;
+        }
+        if (moved) {
+            UpdateCompletionBubblePosition();
         }
     }
 
@@ -2558,9 +2791,14 @@ sealed partial class Shelf : Form
         mode = Mode.Idle;
 
         Rectangle targetBounds = ComputeChatPanelBounds();
-        panel.StartPosition = FormStartPosition.Manual;
-        panel.TopMost = true;
-        panel.Bounds = targetBounds;
+        positioningChatPanel = true;
+        try {
+            panel.StartPosition = FormStartPosition.Manual;
+            panel.TopMost = true;
+            panel.Bounds = targetBounds;
+        } finally {
+            positioningChatPanel = false;
+        }
 
         if (!panel.Visible) {
             panel.Show();
@@ -2588,14 +2826,35 @@ sealed partial class Shelf : Form
         }
     }
 
+    void OnChatPanelLocationChanged(object sender, EventArgs e) {
+        Form panel = sender as Form;
+        if (panel == null || panel != chatPanel || closingChatPanelOnExit || positioningChatPanel) return;
+        if (ChatVisible) {
+            UpdateCompletionBubblePosition();
+        }
+    }
+
+    void OnChatPanelUserMoved(object sender, EventArgs e) {
+        Form panel = sender as Form;
+        if (panel == null || panel != chatPanel || closingChatPanelOnExit || uiResourcesDisposed || IsDisposed || Disposing) return;
+        Rectangle desired = new Rectangle(panel.Location, GetChatPanelSize(panel));
+        Rectangle clamped = ClampMonitorBoundsToScreens(desired, GetScreenWorkingAreas(), area);
+        SaveCustomMonitorLocation(clamped.Location);
+        if (panel.Bounds != clamped) {
+            positioningChatPanel = true;
+            try {
+                panel.Bounds = clamped;
+            } finally {
+                positioningChatPanel = false;
+            }
+        }
+        UpdateCompletionBubblePosition();
+    }
+
     void OnChatPanelDisposed(object sender, EventArgs e) {
         Form panel = sender as Form;
         if (panel == null || panel != chatPanel) return;
-        if (wiredChatPanel == panel) {
-            panel.VisibleChanged -= OnChatPanelVisibleChanged;
-            panel.Disposed -= OnChatPanelDisposed;
-            wiredChatPanel = null;
-        }
+        UnwireChatPanel(panel);
         chatPanel = null;
         if (!closingChatPanelOnExit) {
             RestoreNormalShelfAfterChat();

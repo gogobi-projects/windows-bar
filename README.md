@@ -18,7 +18,9 @@ To check that icons stay anchored as the panel opens, run `..\perf\reveal.ps1 -E
 
 ## Usage and completion alerts
 
-Double-click the black edge bar to check remaining quota and reset times. Double-click again to return to files. Codex and Antigravity use their local command-line sign-ins. Claude and Gemini account quotas are unavailable.
+Click the tab for a brief pulse. Double-click to check remaining quota and reset times. Drag the monitor by its header to place it anywhere on your desktop. File Bank remembers its position and keeps the bar on the screen edge. To bring the monitor back beside the bar, right-click the bar and choose Reset monitor placement. Double-click the bar again to return to files.
+
+Select Codex or Antigravity to use your existing local sign-in. If prompted, choose Link account and finish signing in with the provider. File Bank checks for updated usage automatically. Claude and Gemini account quotas are unavailable.
 
 When a local Codex turn finishes, a small bubble appears beside the bar and fades away without taking focus. Right-click the bar to turn notifications on or off. File Bank watches for new completion events in the local Codex sessions folder. Remote sessions and sessions without local event logs cannot trigger alerts. A finished turn does not guarantee that a build or task succeeded.
 

@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -11,11 +12,70 @@ using System.Web.Script.Serialization;
 
 internal static class MiniQuota
 {
+    internal const string StateConnected = "connected";
+    internal const string StateSignedOut = "signed-out";
+    internal const string StateMissing = "missing";
+    internal const string StateUnsupported = "unsupported";
+    internal const string StateUnknown = "unknown";
+
     const string UnavailableText = "Usage unavailable";
+    const string CodexInstallDocsUrl = "https://developers.openai.com/codex/cli";
+    const string AntigravityInstallDocsUrl = "https://antigravity.google/docs/getting-started/?tab=cli";
     const int ProcessTimeoutMs = 8000;
     const int GracefulExitWaitMs = 350;
     const int MaxStdoutChars = 262144;
     static readonly DateTime UnixEpochUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+    internal static bool SkipDefaultInstallPathsForTest = false;
+    internal static Func<ProcessStartInfo, CancellationToken, Task<CommandResult>> RunProcessOverride = null;
+    internal static Action<ProcessStartInfo> StartExternalProcessOverride = null;
+
+    internal enum ProviderKind
+    {
+        Unsupported,
+        Codex,
+        Antigravity
+    }
+
+    sealed class ProviderSpec
+    {
+        public ProviderKind Kind;
+        public string Name;
+        public string StatusArguments;
+        public string LoginArguments;
+        public string InstallUrl;
+        public string MissingCliMessage;
+    }
+
+    internal sealed class CommandResult
+    {
+        public int ExitCode;
+        public string StdOut;
+        public string StdErr;
+        public bool TimedOut;
+        public bool FileMissing;
+        public bool StartFailed;
+    }
+
+    static readonly ProviderSpec CodexSpec = new ProviderSpec
+    {
+        Kind = ProviderKind.Codex,
+        Name = "Codex",
+        StatusArguments = "login status",
+        LoginArguments = "login",
+        InstallUrl = CodexInstallDocsUrl,
+        MissingCliMessage = "Codex CLI was not found. Install Codex CLI and try again."
+    };
+
+    static readonly ProviderSpec AntigravitySpec = new ProviderSpec
+    {
+        Kind = ProviderKind.Antigravity,
+        Name = "Antigravity",
+        StatusArguments = "login --status",
+        LoginArguments = "login",
+        InstallUrl = AntigravityInstallDocsUrl,
+        MissingCliMessage = "Antigravity CLI (agy) was not found. Install Antigravity CLI and try again."
+    };
 
     struct QuotaWindow
     {
@@ -30,21 +90,45 @@ internal static class MiniQuota
         public string Arguments;
     }
 
+    static ProviderSpec ResolveProvider(string provider)
+    {
+        if (string.IsNullOrWhiteSpace(provider))
+        {
+            return null;
+        }
+
+        string normalized = provider.Trim();
+        if (string.Equals(normalized, "Codex", StringComparison.OrdinalIgnoreCase))
+        {
+            return CodexSpec;
+        }
+        if (string.Equals(normalized, "Antigravity", StringComparison.OrdinalIgnoreCase))
+        {
+            return AntigravitySpec;
+        }
+        return null;
+    }
+
     public static async Task<string> ReadAsync(string provider, CancellationToken token)
     {
-        if (token.IsCancellationRequested || string.IsNullOrWhiteSpace(provider))
+        if (token.IsCancellationRequested)
         {
             return UnavailableText;
         }
 
-        string normalized = provider.Trim();
+        ProviderSpec spec = ResolveProvider(provider);
+        if (spec == null)
+        {
+            return UnavailableText;
+        }
+
         try
         {
-            if (string.Equals(normalized, "Codex", StringComparison.OrdinalIgnoreCase))
+            if (spec.Kind == ProviderKind.Codex)
             {
                 return await ReadCodexAsync(token).ConfigureAwait(false);
             }
-            if (string.Equals(normalized, "Antigravity", StringComparison.OrdinalIgnoreCase))
+            if (spec.Kind == ProviderKind.Antigravity)
             {
                 return await ReadAntigravityAsync(token).ConfigureAwait(false);
             }
@@ -57,9 +141,81 @@ internal static class MiniQuota
         return UnavailableText;
     }
 
+    public static async Task<string> GetAccountStateAsync(string provider, CancellationToken token)
+    {
+        ProviderSpec spec = ResolveProvider(provider);
+        if (spec == null)
+        {
+            return StateUnsupported;
+        }
+
+        if (token.IsCancellationRequested)
+        {
+            return StateUnknown;
+        }
+
+        try
+        {
+            ProcessLauncher launcher = ResolveProviderCommand(spec, spec.StatusArguments, false);
+            if (launcher == null)
+            {
+                return StateMissing;
+            }
+
+            CommandResult result = await RunStatusCommandAsync(launcher, token).ConfigureAwait(false);
+            return ClassifyAccountState(spec.Kind, result);
+        }
+        catch
+        {
+            return StateUnknown;
+        }
+    }
+
+    public static void LinkAccount(string provider)
+    {
+        ProviderSpec spec = ResolveProvider(provider);
+        if (spec == null)
+        {
+            throw new NotSupportedException("Account linking is only supported for Codex and Antigravity.");
+        }
+
+        ProcessLauncher launcher = ResolveProviderCommand(spec, spec.LoginArguments, true);
+        if (launcher == null)
+        {
+            throw new FileNotFoundException(spec.MissingCliMessage);
+        }
+
+        ProcessStartInfo psi = new ProcessStartInfo
+        {
+            FileName = launcher.FileName,
+            Arguments = launcher.Arguments,
+            UseShellExecute = true,
+            WindowStyle = ProcessWindowStyle.Normal
+        };
+
+        StartExternalProcess(psi, "Unable to launch the interactive sign-in terminal for " + spec.Name + ".");
+    }
+
+    public static void OpenInstallPage(string provider)
+    {
+        ProviderSpec spec = ResolveProvider(provider);
+        if (spec == null)
+        {
+            throw new NotSupportedException("Install documentation is only available for Codex and Antigravity.");
+        }
+
+        ProcessStartInfo psi = new ProcessStartInfo
+        {
+            FileName = spec.InstallUrl,
+            UseShellExecute = true
+        };
+
+        StartExternalProcess(psi, "Unable to open the install documentation page for " + spec.Name + ".");
+    }
+
     static async Task<string> ReadCodexAsync(CancellationToken outerToken)
     {
-        ProcessLauncher launcher = ResolveCodexLauncher();
+        ProcessLauncher launcher = ResolveCodexCommand("app-server --stdio", false);
         if (launcher == null)
         {
             return UnavailableText;
@@ -153,8 +309,8 @@ internal static class MiniQuota
 
     static async Task<string> ReadAntigravityAsync(CancellationToken outerToken)
     {
-        string agyPath = ResolveAgyPath();
-        if (agyPath == null)
+        ProcessLauncher launcher = ResolveAgyCommand("usage --json", false);
+        if (launcher == null)
         {
             return UnavailableText;
         }
@@ -162,7 +318,7 @@ internal static class MiniQuota
         using (CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(outerToken))
         {
             cts.CancelAfter(ProcessTimeoutMs);
-            Process process = StartProcess(agyPath, "usage --json");
+            Process process = StartProcess(launcher.FileName, launcher.Arguments);
             if (process == null)
             {
                 return UnavailableText;
@@ -602,16 +758,47 @@ internal static class MiniQuota
         return rounded;
     }
 
-    static ProcessLauncher ResolveCodexLauncher()
+    static ProcessLauncher ResolveProviderCommand(ProviderSpec spec, string arguments, bool forShellExecute)
     {
-        string codexCmd = FindExecutable("codex.cmd", Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "npm",
-            "codex.cmd"));
-
-        if (codexCmd != null)
+        if (spec.Kind == ProviderKind.Codex)
         {
-            string npmDir = Path.GetDirectoryName(codexCmd);
+            return ResolveCodexCommand(arguments, forShellExecute);
+        }
+        if (spec.Kind == ProviderKind.Antigravity)
+        {
+            return ResolveAgyCommand(arguments, forShellExecute);
+        }
+        return null;
+    }
+
+    static ProcessLauncher ResolveCodexCommand(string arguments, bool forShellExecute)
+    {
+        string onPath = FindFirstOnPath("codex.exe", "codex.cmd");
+        if (onPath != null)
+        {
+            return BuildCodexLauncherFromPath(onPath, arguments, forShellExecute);
+        }
+
+        if (!SkipDefaultInstallPathsForTest)
+        {
+            string fallbackCmd = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "npm",
+                "codex.cmd");
+            if (File.Exists(fallbackCmd))
+            {
+                return BuildCodexLauncherFromPath(fallbackCmd, arguments, forShellExecute);
+            }
+        }
+
+        return null;
+    }
+
+    static ProcessLauncher BuildCodexLauncherFromPath(string resolvedPath, string arguments, bool forShellExecute)
+    {
+        if (resolvedPath.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase))
+        {
+            string npmDir = Path.GetDirectoryName(resolvedPath);
             string codexJs = Path.Combine(npmDir, "node_modules", "@openai", "codex", "bin", "codex.js");
             if (File.Exists(codexJs))
             {
@@ -621,23 +808,22 @@ internal static class MiniQuota
                     return new ProcessLauncher
                     {
                         FileName = nodeExe,
-                        Arguments = QuoteArg(codexJs) + " app-server --stdio"
+                        Arguments = QuoteArg(codexJs) + " " + arguments
                     };
                 }
             }
-        }
 
-        string codexExe = FindExecutable("codex.exe", null);
-        if (codexExe != null)
-        {
-            return new ProcessLauncher
+            if (!forShellExecute)
             {
-                FileName = codexExe,
-                Arguments = "app-server --stdio"
-            };
+                return BuildCmdExeShimLauncher(resolvedPath, arguments);
+            }
         }
 
-        return null;
+        return new ProcessLauncher
+        {
+            FileName = resolvedPath,
+            Arguments = arguments
+        };
     }
 
     static string ResolveNodePath(string npmDir)
@@ -657,51 +843,112 @@ internal static class MiniQuota
             return onPath;
         }
 
-        string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-        string pfNode = Path.Combine(pf, "nodejs", "node.exe");
-        if (File.Exists(pfNode))
+        if (!SkipDefaultInstallPathsForTest)
         {
-            return pfNode;
-        }
-
-        string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
-        if (!string.IsNullOrEmpty(pf86))
-        {
-            string pf86Node = Path.Combine(pf86, "nodejs", "node.exe");
-            if (File.Exists(pf86Node))
+            string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            string pfNode = Path.Combine(pf, "nodejs", "node.exe");
+            if (File.Exists(pfNode))
             {
-                return pf86Node;
+                return pfNode;
+            }
+
+            string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+            if (!string.IsNullOrEmpty(pf86))
+            {
+                string pf86Node = Path.Combine(pf86, "nodejs", "node.exe");
+                if (File.Exists(pf86Node))
+                {
+                    return pf86Node;
+                }
             }
         }
 
         return null;
     }
 
-    static string ResolveAgyPath()
+    static ProcessLauncher ResolveAgyCommand(string arguments, bool forShellExecute)
     {
-        return FindExecutable("agy.exe", Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "agy",
-            "bin",
-            "agy.exe"));
+        string onPath = FindFirstOnPath("agy.exe", "agy.cmd");
+        if (onPath != null)
+        {
+            return BuildDirectOrCmdLauncher(onPath, arguments, forShellExecute);
+        }
+
+        if (!SkipDefaultInstallPathsForTest)
+        {
+            string fallbackExe = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "agy",
+                "bin",
+                "agy.exe");
+            if (File.Exists(fallbackExe))
+            {
+                return BuildDirectOrCmdLauncher(fallbackExe, arguments, forShellExecute);
+            }
+        }
+
+        return null;
     }
 
-    static string FindExecutable(string fileName, string fallbackPath)
+    static ProcessLauncher BuildDirectOrCmdLauncher(string resolvedPath, string arguments, bool forShellExecute)
+    {
+        if (!forShellExecute && resolvedPath.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase))
+        {
+            return BuildCmdExeShimLauncher(resolvedPath, arguments);
+        }
+
+        return new ProcessLauncher
+        {
+            FileName = resolvedPath,
+            Arguments = arguments
+        };
+    }
+
+    static ProcessLauncher BuildCmdExeShimLauncher(string cmdPath, string arguments)
+    {
+        return new ProcessLauncher
+        {
+            FileName = GetCmdExePath(),
+            Arguments = "/d /s /c \"" + QuoteArg(cmdPath) + " " + arguments + "\""
+        };
+    }
+
+    static string GetCmdExePath()
+    {
+        string sysDir = Environment.SystemDirectory;
+        if (!string.IsNullOrEmpty(sysDir))
+        {
+            string cmd = Path.Combine(sysDir, "cmd.exe");
+            if (File.Exists(cmd))
+            {
+                return cmd;
+            }
+        }
+        return "cmd.exe";
+    }
+
+    static string FindFirstOnPath(params string[] fileNames)
     {
         string pathEnv = Environment.GetEnvironmentVariable("PATH");
-        if (!string.IsNullOrEmpty(pathEnv))
+        if (string.IsNullOrEmpty(pathEnv) || fileNames == null || fileNames.Length == 0)
         {
-            string[] dirs = pathEnv.Split(';');
-            for (int i = 0; i < dirs.Length; i++)
+            return null;
+        }
+
+        string[] dirs = pathEnv.Split(';');
+        for (int i = 0; i < dirs.Length; i++)
+        {
+            string dir = dirs[i].Trim().Trim('"');
+            if (string.IsNullOrEmpty(dir))
             {
-                string dir = dirs[i].Trim().Trim('"');
-                if (string.IsNullOrEmpty(dir))
-                {
-                    continue;
-                }
+                continue;
+            }
+
+            for (int j = 0; j < fileNames.Length; j++)
+            {
                 try
                 {
-                    string candidate = Path.Combine(dir, fileName);
+                    string candidate = Path.Combine(dir, fileNames[j]);
                     if (File.Exists(candidate))
                     {
                         return candidate;
@@ -713,12 +960,204 @@ internal static class MiniQuota
             }
         }
 
-        if (!string.IsNullOrEmpty(fallbackPath) && File.Exists(fallbackPath))
+        return null;
+    }
+
+    static string FindExecutable(string fileName, string fallbackPath)
+    {
+        string onPath = FindFirstOnPath(fileName);
+        if (onPath != null)
+        {
+            return onPath;
+        }
+
+        if (!SkipDefaultInstallPathsForTest && !string.IsNullOrEmpty(fallbackPath) && File.Exists(fallbackPath))
         {
             return fallbackPath;
         }
 
         return null;
+    }
+
+    internal static string ClassifyAccountState(ProviderKind kind, CommandResult result)
+    {
+        if (kind == ProviderKind.Unsupported)
+        {
+            return StateUnsupported;
+        }
+        if (result == null)
+        {
+            return StateUnknown;
+        }
+        if (result.FileMissing)
+        {
+            return StateMissing;
+        }
+        if (result.TimedOut || result.StartFailed)
+        {
+            return StateUnknown;
+        }
+
+        string combined = ((result.StdOut ?? string.Empty) + "\n" + (result.StdErr ?? string.Empty)).Trim();
+        string lower = combined.ToLowerInvariant();
+
+        bool hasSignedOutSignal = ContainsAny(
+            lower,
+            "not logged in",
+            "not signed in",
+            "logged out",
+            "signed out",
+            "please sign in",
+            "no credentials",
+            "not authenticated",
+            "unauthenticated",
+            "authentication required",
+            "login required");
+
+        if (result.ExitCode == 0)
+        {
+            return hasSignedOutSignal ? StateSignedOut : StateConnected;
+        }
+
+        if (hasSignedOutSignal)
+        {
+            return StateSignedOut;
+        }
+
+        return StateUnknown;
+    }
+
+    static bool ContainsAny(string haystack, params string[] needles)
+    {
+        if (string.IsNullOrEmpty(haystack) || needles == null)
+        {
+            return false;
+        }
+        for (int i = 0; i < needles.Length; i++)
+        {
+            if (haystack.IndexOf(needles[i], StringComparison.Ordinal) >= 0)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static async Task<CommandResult> RunStatusCommandAsync(ProcessLauncher launcher, CancellationToken outerToken)
+    {
+        ProcessStartInfo psi = new ProcessStartInfo
+        {
+            FileName = launcher.FileName,
+            Arguments = launcher.Arguments,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+
+        if (RunProcessOverride != null)
+        {
+            return await RunProcessOverride(psi, outerToken).ConfigureAwait(false);
+        }
+
+        using (CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(outerToken))
+        {
+            cts.CancelAfter(ProcessTimeoutMs);
+            Process process;
+            try
+            {
+                process = Process.Start(psi);
+            }
+            catch (Win32Exception ex)
+            {
+                if (ex.NativeErrorCode == 2 || ex.NativeErrorCode == 3)
+                {
+                    return new CommandResult { FileMissing = true };
+                }
+                return new CommandResult { StartFailed = true };
+            }
+            catch (FileNotFoundException)
+            {
+                return new CommandResult { FileMissing = true };
+            }
+            catch
+            {
+                return new CommandResult { StartFailed = true };
+            }
+
+            if (process == null)
+            {
+                return new CommandResult { StartFailed = true };
+            }
+
+            object sync = new object();
+            bool disposed = false;
+            using (cts.Token.Register(delegate
+            {
+                lock (sync)
+                {
+                    if (!disposed)
+                    {
+                        KillProcessTree(process);
+                    }
+                }
+            }))
+            {
+                try
+                {
+                    try
+                    {
+                        process.StandardInput.Close();
+                    }
+                    catch
+                    {
+                    }
+
+                    Task<string> stdoutTask = ReadBoundedTextAsync(process.StandardOutput, MaxStdoutChars, cts.Token);
+                    Task<string> stderrTask = ReadBoundedTextAsync(process.StandardError, MaxStdoutChars, cts.Token);
+                    await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+
+                    if (cts.IsCancellationRequested || !WaitForExitBounded(process, 1000))
+                    {
+                        return new CommandResult { TimedOut = true };
+                    }
+
+                    return new CommandResult
+                    {
+                        ExitCode = process.ExitCode,
+                        StdOut = stdoutTask.Result,
+                        StdErr = stderrTask.Result
+                    };
+                }
+                catch
+                {
+                    return new CommandResult { StartFailed = true };
+                }
+                finally
+                {
+                    CleanupProcess(process, sync, ref disposed);
+                }
+            }
+        }
+    }
+
+    static void StartExternalProcess(ProcessStartInfo psi, string fallbackErrorMessage)
+    {
+        if (StartExternalProcessOverride != null)
+        {
+            StartExternalProcessOverride(psi);
+            return;
+        }
+
+        Process process = Process.Start(psi);
+        if (process == null)
+        {
+            throw new InvalidOperationException(fallbackErrorMessage);
+        }
+        process.Dispose();
     }
 
     static Process StartProcess(string fileName, string arguments)
