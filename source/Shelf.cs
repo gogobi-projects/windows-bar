@@ -26,6 +26,7 @@ sealed partial class Shelf : Form
     const int SPI_SETWORKAREA = 0x002F;
     const int WS_EX_TOOLWINDOW = 0x00000080;
     const int WS_EX_LAYERED = 0x00080000;
+    const int CS_DBLCLKS = 0x0008;
     const int HTTRANSPARENT = -1;
     const int HTCLIENT = 1;
     const uint TME_LEAVE = 0x00000002;
@@ -45,6 +46,10 @@ sealed partial class Shelf : Form
     const int ProgrammaticExpandLingerMs = 450;
     const int CompactMusicTimerMs = 75;
     const int ExpandedMusicTimerMs = 1000;
+    const int ChatPanelWidth = 400;
+    const int ChatPanelHeight = 580;
+    const int ChatPanelGap = 8;
+    const int ChatPanelMargin = 8;
 
     sealed class AnimationClock : IDisposable
     {
@@ -348,6 +353,21 @@ sealed partial class Shelf : Form
     internal bool? simulatedMusicAvailable = null;
     internal bool? simulatedMusicPlaying = null;
     internal Func<Point, Rectangle, bool> musicClickHook = null;
+    internal Func<Form> chatPanelFactory = null;
+    internal Form chatPanel;
+    Form wiredChatPanel;
+    bool closingChatPanelOnExit;
+    bool positioningChatPanel;
+    bool handledDoubleClickInMouseDown;
+    bool suppressMouseUpAfterDoubleClick;
+    bool hasPendingScrollUndo;
+    int pendingScrollUndoFirst;
+    Point pendingScrollUndoScreen;
+    long pendingScrollUndoTicks;
+
+    internal bool ChatVisible {
+        get { return chatPanel != null && !chatPanel.IsDisposed && chatPanel.Visible; }
+    }
 
     bool HasMusic {
         get { return simulatedMusicAvailable.HasValue ? simulatedMusicAvailable.Value : (music != null && music.Available); }
@@ -383,6 +403,7 @@ sealed partial class Shelf : Form
         get {
             var cp = base.CreateParams;
             cp.ExStyle |= WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+            cp.ClassStyle |= CS_DBLCLKS;
             return cp;
         }
     }
@@ -417,7 +438,13 @@ sealed partial class Shelf : Form
         TopMost = AllowDrop = true;
         DoubleBuffered = false;
         BackColor = Color.Black;
-        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.Opaque, true);
+        SetStyle(
+            ControlStyles.AllPaintingInWmPaint |
+            ControlStyles.UserPaint |
+            ControlStyles.Opaque |
+            ControlStyles.StandardClick |
+            ControlStyles.StandardDoubleClick,
+            true);
         SetStyle(ControlStyles.OptimizedDoubleBuffer, false);
         if (File.Exists(settings)) {
             var a = File.ReadAllLines(settings);
@@ -486,6 +513,19 @@ sealed partial class Shelf : Form
         UnregisterAllHotkeys();
         if (uiResourcesDisposed) return;
         uiResourcesDisposed = true;
+        closingChatPanelOnExit = true;
+        if (chatPanel != null) {
+            var cp = chatPanel;
+            chatPanel = null;
+            if (wiredChatPanel == cp) {
+                cp.VisibleChanged -= OnChatPanelVisibleChanged;
+                cp.Disposed -= OnChatPanelDisposed;
+                wiredChatPanel = null;
+            }
+            if (!cp.IsDisposed) {
+                cp.Dispose();
+            }
+        }
         if (music != null) {
             var m = music;
             music = null;
@@ -567,6 +607,8 @@ sealed partial class Shelf : Form
     }
 
     void SyncMusicTimer() {
+        if (ChatVisible && !positioningChatPanel)
+            PositionChatPanel();
         int desired = DesiredMusicTimerIntervalMs();
         if (desired <= 0) {
             if (musicTimer.Enabled) musicTimer.Stop();
@@ -626,7 +668,7 @@ sealed partial class Shelf : Form
 
     bool CanRegisterShelfHotkey() {
         return IsHandleCreated && !IsDisposed && !Disposing && Visible &&
-               expanded && pointerInside &&
+               expanded && pointerInside && !ChatVisible &&
                mode == Mode.Idle && !dropping && !modal && !menu.Visible &&
                !ContainsFocus && !suppressHotkeyUntilPointerActivity &&
                IsPointerOverVisibleShelf();
@@ -840,6 +882,7 @@ sealed partial class Shelf : Form
             DismissPictureZoom();
             area = nextArea;
             Arrange();
+            if (ChatVisible) PositionChatPanel();
         }
     }
 
@@ -934,6 +977,9 @@ sealed partial class Shelf : Form
     }
 
     void Expand(bool show) {
+        if (show && ChatVisible) {
+            return;
+        }
         if (show) {
             if (IsCursorOnShelf()) pointerInside = true;
             leaveAtTicks = DeadlineTicks(pointerInside ? LeaveCollapseDelayMs : ProgrammaticExpandLingerMs);
@@ -1584,6 +1630,7 @@ sealed partial class Shelf : Form
             });
             menu.Items.Add(restoreMenu);
         }
+        menu.Items.Add(ChatVisible ? "Hide Mini Codex" : "Mini Codex", null, (s, e) => ToggleChat());
         menu.Items.Add("Exit File Bank", null, (s, e) => Close());
     }
 
@@ -1673,6 +1720,7 @@ sealed partial class Shelf : Form
             }
             grabEdge = edge;
         }
+        if (ChatVisible) PositionChatPanel();
     }
 
     protected override void OnMouseEnter(EventArgs e) {
@@ -1737,6 +1785,7 @@ sealed partial class Shelf : Form
         hoverScrollbar = true;
         Capture = true;
 
+        int prevFirst = first;
         if (coord >= thumbStart && coord < thumbEnd) {
             scrollDragGrabOffset = coord - thumbStart;
         } else {
@@ -1751,6 +1800,12 @@ sealed partial class Shelf : Form
                     nextFirst = Math.Max(first + 1, nextFirst);
                 first = Math.Max(0, Math.Min(maxFirst, nextFirst));
             }
+        }
+        hasPendingScrollUndo = first != prevFirst;
+        if (hasPendingScrollUndo) {
+            pendingScrollUndoFirst = prevFirst;
+            pendingScrollUndoScreen = ClientToScreenPoint(location);
+            pendingScrollUndoTicks = Stopwatch.GetTimestamp();
         }
 
         PresentFrame();
@@ -1792,20 +1847,50 @@ sealed partial class Shelf : Form
     }
 
     protected override void OnMouseDown(MouseEventArgs e) {
+        base.OnMouseDown(e);
         Activate(); Focus();
         DismissPictureZoom();
         int i = Hit(e.Location);
         if (e.Button == MouseButtons.Right) { MenuAt(e.Location, i); return; }
         if (e.Button != MouseButtons.Left) return;
         start = ClientToScreenPoint(e.Location);
-        if (HandleScrollMouseDown(e.Location)) return;
+        bool isDoubleClick = e.Clicks == 2;
+        if (!isDoubleClick) {
+            suppressMouseUpAfterDoubleClick = false;
+            handledDoubleClickInMouseDown = false;
+            hasPendingScrollUndo = false;
+            if (HandleScrollMouseDown(e.Location)) return;
+        }
         hoverScrollbar = false;
         if (expanded && !animation.Enabled && !RailHit(e.Location) && HasMusic && body.Contains(e.Location)) {
             Rectangle musicRect = CardRect(0);
             if (musicRect.Contains(e.Location) && TryHandleMusicClick(e.Location, musicRect)) {
+                if (isDoubleClick) {
+                    handledDoubleClickInMouseDown = true;
+                    suppressMouseUpAfterDoubleClick = true;
+                }
                 PresentFrame();
                 SyncHotkeys();
                 SyncMusicTimer();
+                return;
+            }
+        }
+        if (isDoubleClick) {
+            if (i >= 0 && files != null && i < files.Length) {
+                selected = i;
+                pressed = null;
+                mode = Mode.Idle;
+                PresentFrame();
+                Reveal(files[i]);
+                handledDoubleClickInMouseDown = true;
+                suppressMouseUpAfterDoubleClick = true;
+                SyncHotkeys();
+                return;
+            }
+            if (TryHandleChatDoubleClick(e.Location)) {
+                handledDoubleClickInMouseDown = true;
+                suppressMouseUpAfterDoubleClick = true;
+                SyncHotkeys();
                 return;
             }
         }
@@ -1813,9 +1898,43 @@ sealed partial class Shelf : Form
             BeginHandleGrab(start);
         } else {
             selected = i; pressed = files[i]; mode = Mode.File; PresentFrame();
-            if (e.Clicks == 2) { mode = Mode.Idle; Reveal(pressed); }
         }
         SyncHotkeys();
+    }
+
+    protected override void OnMouseDoubleClick(MouseEventArgs e) {
+        base.OnMouseDoubleClick(e);
+        if (e.Button != MouseButtons.Left) return;
+        if (handledDoubleClickInMouseDown) {
+            handledDoubleClickInMouseDown = false;
+            return;
+        }
+        DismissPictureZoom();
+        int i = Hit(e.Location);
+        if (expanded && !animation.Enabled && !RailHit(e.Location) && HasMusic && body.Contains(e.Location)) {
+            Rectangle musicRect = CardRect(0);
+            if (musicRect.Contains(e.Location) && TryHandleMusicClick(e.Location, musicRect)) {
+                suppressMouseUpAfterDoubleClick = true;
+                PresentFrame();
+                SyncHotkeys();
+                SyncMusicTimer();
+                return;
+            }
+        }
+        if (i >= 0 && files != null && i < files.Length) {
+            selected = i;
+            pressed = null;
+            mode = Mode.Idle;
+            PresentFrame();
+            Reveal(files[i]);
+            suppressMouseUpAfterDoubleClick = true;
+            SyncHotkeys();
+            return;
+        }
+        if (TryHandleChatDoubleClick(e.Location)) {
+            suppressMouseUpAfterDoubleClick = true;
+            SyncHotkeys();
+        }
     }
 
     protected override void OnMouseMove(MouseEventArgs e) {
@@ -1928,6 +2047,17 @@ sealed partial class Shelf : Form
     }
 
     protected override void OnMouseUp(MouseEventArgs e) {
+        base.OnMouseUp(e);
+        if (suppressMouseUpAfterDoubleClick) {
+            suppressMouseUpAfterDoubleClick = false;
+            handledDoubleClickInMouseDown = false;
+            hasGrabOffset = false;
+            mode = Mode.Idle;
+            if (Capture) Capture = false;
+            SyncHotkeys();
+            return;
+        }
+        handledDoubleClickInMouseDown = false;
         if (mode == Mode.Scroll) {
             mode = Mode.Idle;
             if (Capture) Capture = false;
@@ -1945,7 +2075,7 @@ sealed partial class Shelf : Form
             try { File.WriteAllLines(settings, new[] { ((int)edge).ToString(), ((int)Math.Round(fraction * 10000)).ToString(), Screen.FromRectangle(liveBounds).DeviceName }); }
             catch (Exception ex) { ShowError("Could not save position: " + ex.Message); }
         } else if (mode == Mode.Handle) {
-            Expand(true);
+            if (!ChatVisible) Expand(true);
         }
         hasGrabOffset = false;
         mode = Mode.Idle;
@@ -2112,6 +2242,7 @@ sealed partial class Shelf : Form
     }
 
     protected override bool ProcessCmdKey(ref Message m, Keys keys) {
+        if (ChatVisible) return base.ProcessCmdKey(ref m, keys);
         if (keys == Keys.Escape) {
             if (mode == Mode.Scroll) {
                 CancelScrollDrag(true);
@@ -2143,5 +2274,209 @@ sealed partial class Shelf : Form
         }
         else return base.ProcessCmdKey(ref m, keys);
         return true;
+    }
+
+    bool IsPointInAnyFileCardSlot(Point p) {
+        if (files == null || files.Length == 0 || !body.Contains(p) || openness < 0.18)
+            return false;
+        int fileStartSlot = MusicSlotCount;
+        int count = CardCount;
+        for (int slot = fileStartSlot; slot < count; slot++) {
+            int index = first + (slot - fileStartSlot);
+            if (index >= files.Length) break;
+            if (CardRect(slot).Contains(p)) return true;
+        }
+        return false;
+    }
+
+    bool CanDoubleClickToggleChatAt(Point location) {
+        if (!ContainsShelfPoint(location))
+            return false;
+        if (RailHit(location))
+            return true;
+        if (CardCount == 0 || openness < 0.18 || body.IsEmpty || !body.Contains(location))
+            return true;
+        if (IsPointInAnyFileCardSlot(location))
+            return false;
+        if (animation.Enabled && HasMusic && CardRect(0).Contains(location))
+            return false;
+        return true;
+    }
+
+    bool TryHandleChatDoubleClick(Point location) {
+        if (!CanDoubleClickToggleChatAt(location))
+            return false;
+        if (hasPendingScrollUndo && RailHit(location)) {
+            Size dblSize = SystemInformation.DoubleClickSize;
+            long elapsedMs = (Stopwatch.GetTimestamp() - pendingScrollUndoTicks) * 1000L / Stopwatch.Frequency;
+            Point screenPt = ClientToScreenPoint(location);
+            if (elapsedMs <= SystemInformation.DoubleClickTime &&
+                Math.Abs(screenPt.X - pendingScrollUndoScreen.X) <= Math.Max(4, dblSize.Width) &&
+                Math.Abs(screenPt.Y - pendingScrollUndoScreen.Y) <= Math.Max(4, dblSize.Height)) {
+                int maxFirst = Math.Max(0, FileCount - FileSlots);
+                first = Math.Max(0, Math.Min(maxFirst, pendingScrollUndoFirst));
+            }
+        }
+        hasPendingScrollUndo = false;
+        CancelScrollDrag(false);
+        hasGrabOffset = false;
+        pressed = null;
+        mode = Mode.Idle;
+        ToggleChat();
+        return true;
+    }
+
+    Form EnsureChatPanel() {
+        if (uiResourcesDisposed || IsDisposed || Disposing) return null;
+        if (chatPanel == null || chatPanel.IsDisposed) {
+            Form panel = chatPanelFactory != null ? chatPanelFactory() : new ChatPanel();
+            if (panel == null) return null;
+            chatPanel = panel;
+        }
+        if (wiredChatPanel != chatPanel) {
+            if (wiredChatPanel != null) {
+                wiredChatPanel.VisibleChanged -= OnChatPanelVisibleChanged;
+                wiredChatPanel.Disposed -= OnChatPanelDisposed;
+            }
+            wiredChatPanel = chatPanel;
+            wiredChatPanel.VisibleChanged += OnChatPanelVisibleChanged;
+            wiredChatPanel.Disposed += OnChatPanelDisposed;
+        }
+        return chatPanel;
+    }
+
+    Rectangle ComputeCollapsedRailScreenBounds() {
+        double s = Math.Round(EdgeToPerimeter(edge, fraction));
+        RectangleF railBounds;
+        int cornerIndex;
+        ComputeCollapsedRailInfo(s, RailThickness, out railBounds, out cornerIndex);
+        Rectangle r = Rectangle.Intersect(EnclosingRect(railBounds), area);
+        if (r.IsEmpty) r = EnclosingRect(railBounds);
+        return r;
+    }
+
+    Rectangle ComputeChatPanelBounds() {
+        Rectangle rail = ComputeCollapsedRailScreenBounds();
+        int w = Math.Min(ChatPanelWidth, Math.Max(1, area.Width));
+        int h = Math.Min(ChatPanelHeight, Math.Max(1, area.Height));
+
+        int marginX = Math.Min(ChatPanelMargin, Math.Max(0, (area.Width - w) / 2));
+        int marginY = Math.Min(ChatPanelMargin, Math.Max(0, (area.Height - h) / 2));
+        int minX = area.Left + marginX;
+        int maxX = Math.Max(minX, area.Right - marginX - w);
+        int minY = area.Top + marginY;
+        int maxY = Math.Max(minY, area.Bottom - marginY - h);
+
+        int railCenterX = rail.Left + rail.Width / 2;
+        int railCenterY = rail.Top + rail.Height / 2;
+
+        int x;
+        int y;
+        if (edge == Edge.Right) {
+            x = Math.Max(minX, rail.Left - ChatPanelGap - w);
+            y = Math.Max(minY, Math.Min(maxY, railCenterY - h / 2));
+        } else if (edge == Edge.Left) {
+            x = Math.Min(maxX, rail.Right + ChatPanelGap);
+            y = Math.Max(minY, Math.Min(maxY, railCenterY - h / 2));
+        } else if (edge == Edge.Top) {
+            x = Math.Max(minX, Math.Min(maxX, railCenterX - w / 2));
+            y = Math.Min(maxY, rail.Bottom + ChatPanelGap);
+        } else {
+            x = Math.Max(minX, Math.Min(maxX, railCenterX - w / 2));
+            y = Math.Max(minY, rail.Top - ChatPanelGap - h);
+        }
+
+        return new Rectangle(x, y, w, h);
+    }
+
+    void PositionChatPanel() {
+        if (chatPanel == null || chatPanel.IsDisposed || positioningChatPanel) return;
+        positioningChatPanel = true;
+        try {
+            Rectangle targetBounds = ComputeChatPanelBounds();
+            if (chatPanel.Bounds != targetBounds) {
+                chatPanel.Bounds = targetBounds;
+            }
+        } finally {
+            positioningChatPanel = false;
+        }
+    }
+
+    internal void ToggleChat() {
+        if (uiResourcesDisposed || IsDisposed || Disposing) return;
+        if (ChatVisible) {
+            HideChatPanel();
+        } else {
+            ShowChatPanel();
+        }
+    }
+
+    void ShowChatPanel() {
+        Form panel = EnsureChatPanel();
+        if (panel == null || panel.IsDisposed) return;
+
+        DismissPictureZoom();
+        CancelScrollDrag(false);
+        hasGrabOffset = false;
+        pressed = null;
+        mode = Mode.Idle;
+
+        Rectangle targetBounds = ComputeChatPanelBounds();
+        panel.StartPosition = FormStartPosition.Manual;
+        panel.TopMost = true;
+        panel.Bounds = targetBounds;
+
+        if (!panel.Visible) {
+            panel.Show();
+        }
+        PositionChatPanel();
+        panel.Activate();
+
+        Expand(false);
+        UnregisterAllHotkeys();
+        SyncHotkeys();
+        SyncMusicTimer();
+    }
+
+    void HideChatPanel() {
+        if (chatPanel == null || chatPanel.IsDisposed || !chatPanel.Visible) return;
+        chatPanel.Hide();
+    }
+
+    void OnChatPanelVisibleChanged(object sender, EventArgs e) {
+        Form panel = sender as Form;
+        if (panel == null || panel != chatPanel || closingChatPanelOnExit) return;
+        if (!panel.Visible) {
+            RestoreNormalShelfAfterChat();
+        }
+    }
+
+    void OnChatPanelDisposed(object sender, EventArgs e) {
+        Form panel = sender as Form;
+        if (panel == null || panel != chatPanel) return;
+        if (wiredChatPanel == panel) {
+            panel.VisibleChanged -= OnChatPanelVisibleChanged;
+            panel.Disposed -= OnChatPanelDisposed;
+            wiredChatPanel = null;
+        }
+        chatPanel = null;
+        if (!closingChatPanelOnExit) {
+            RestoreNormalShelfAfterChat();
+        }
+    }
+
+    void RestoreNormalShelfAfterChat() {
+        if (uiResourcesDisposed || IsDisposed || Disposing) return;
+        suppressHoverUntilCollapsed = false;
+        if (mode == Mode.Handle) mode = Mode.Idle;
+        Arrange();
+        PresentFrame();
+        if (mode == Mode.Idle && !dropping && !modal && !menu.Visible &&
+            MouseButtons == MouseButtons.None && IsPointerOverVisibleShelf()) {
+            pointerInside = true;
+            Expand(true);
+        }
+        SyncHotkeys();
+        SyncMusicTimer();
     }
 }

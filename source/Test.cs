@@ -62,6 +62,32 @@ class Test {
         protected override bool ShowWithoutActivation { get { return true; } }
     }
 
+    sealed class FakeMiniCodexForm : Form {
+        public readonly TextBox InputBox = new TextBox();
+        public int ShownCount;
+        public int HiddenCount;
+        bool hasShownOnce;
+
+        public FakeMiniCodexForm() {
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            Size = new Size(340, 440);
+            InputBox.Dock = DockStyle.Bottom;
+            Controls.Add(InputBox);
+        }
+
+        protected override void OnVisibleChanged(EventArgs e) {
+            base.OnVisibleChanged(e);
+            if (Visible) {
+                hasShownOnce = true;
+                ShownCount++;
+            } else if (hasShownOnce) {
+                HiddenCount++;
+            }
+        }
+    }
+
     static Form f;
     static Assembly asm = Assembly.LoadFrom("FileBank.exe");
     static Type t = asm.GetType("Shelf");
@@ -72,6 +98,10 @@ class Test {
     static object Get(string name) { return t.GetField(name, flags).GetValue(f); }
     static void Set(string name, object value) { t.GetField(name, flags).SetValue(f, value); }
     static int Prop(string name) { return (int)t.GetProperty(name, flags).GetValue(f, null); }
+    static object GetAny(string name) { return t.GetField(name, flags | BindingFlags.Public).GetValue(f); }
+    static void SetAny(string name, object value) { t.GetField(name, flags | BindingFlags.Public).SetValue(f, value); }
+    static bool BoolProp(string name) { return (bool)t.GetProperty(name, flags | BindingFlags.Public).GetValue(f, null); }
+    static object RunAny(string name, params object[] args) { return t.GetMethod(name, flags | BindingFlags.Public).Invoke(f, args); }
     static Form GetZoomForm() { return Get("pictureZoom") as Form; }
     static object ZoomProp(Form z, string name) { return z.GetType().GetProperty(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public).GetValue(z, null); }
     static void ZoomRun(Form z, string name, params object[] args) { z.GetType().GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public).Invoke(z, args); }
@@ -316,12 +346,16 @@ class Test {
         return (bool)slot.GetType().GetField("Registered", BindingFlags.Instance | BindingFlags.Public).GetValue(slot);
     }
 
+    static bool TryProbeRegisterHotkey(IntPtr probeHwnd, int id, uint modifiers, uint vk) {
+        if (!RegisterHotKey(probeHwnd, id, modifiers, vk))
+            return false;
+        UnregisterHotKey(probeHwnd, id);
+        return true;
+    }
+
     static bool TryProbeRegisterDeleteHotkey(IntPtr probeHwnd) {
         const uint modNoRepeat = 0x4000;
-        if (!RegisterHotKey(probeHwnd, 0x7777, modNoRepeat, (uint)Keys.Delete))
-            return false;
-        UnregisterHotKey(probeHwnd, 0x7777);
-        return true;
+        return TryProbeRegisterHotkey(probeHwnd, 0x7777, modNoRepeat, (uint)Keys.Delete);
     }
 
     static Rectangle LiveFormBounds(Form form) {
@@ -1464,6 +1498,7 @@ class Test {
 
         RunMusicSimulationTests(a);
         RunScrollbarTests(a);
+        RunMiniCodexTests(a);
     }
 
     static void RunMusicSimulationTests(Rectangle a) {
@@ -1808,6 +1843,568 @@ class Test {
                 "Trimmed back to 3 files with first=0");
             Check(ScrollTrack().IsEmpty && ScrollThumb().IsEmpty,
                 "Trimming overflow back to FileSlots=3 clears scrollbar rects");
+        } finally {
+            if (f != null && !f.IsDisposed) f.Close();
+        }
+    }
+
+    static void SendSingleClickScreen(Point screenPt) {
+        SetWindowPos(f.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        Rectangle lb = LiveBounds();
+        Point client = new Point(screenPt.X - lb.X, screenPt.Y - lb.Y);
+        IntPtr lp = MakeLParam(client.X, client.Y);
+        MethodInfo wndProc = t.GetMethod("WndProc", flags);
+        wndProc.Invoke(f, new object[] { Message.Create(f.Handle, 0x0201, (IntPtr)1, lp) });
+        wndProc.Invoke(f, new object[] { Message.Create(f.Handle, 0x0202, IntPtr.Zero, lp) });
+        Application.DoEvents();
+    }
+
+    static void SendDoubleClickScreen(Point screenPt) {
+        SetWindowPos(f.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        Rectangle lb1 = LiveBounds();
+        Point c1 = new Point(screenPt.X - lb1.X, screenPt.Y - lb1.Y);
+        IntPtr lp1 = MakeLParam(c1.X, c1.Y);
+        MethodInfo wndProc = t.GetMethod("WndProc", flags);
+        wndProc.Invoke(f, new object[] { Message.Create(f.Handle, 0x0201, (IntPtr)1, lp1) });
+        wndProc.Invoke(f, new object[] { Message.Create(f.Handle, 0x0202, IntPtr.Zero, lp1) });
+        Pump(20);
+        Rectangle lb2 = LiveBounds();
+        Point c2 = new Point(screenPt.X - lb2.X, screenPt.Y - lb2.Y);
+        IntPtr lp2 = MakeLParam(c2.X, c2.Y);
+        wndProc.Invoke(f, new object[] { Message.Create(f.Handle, 0x0203, (IntPtr)1, lp2) });
+        wndProc.Invoke(f, new object[] { Message.Create(f.Handle, 0x0202, IntPtr.Zero, lp2) });
+        Application.DoEvents();
+    }
+
+    static Point FindExpandedMarginClientPoint() {
+        Rectangle b = (Rectangle)Get("body");
+        Rectangle ds = (Rectangle)Get("dragStrip");
+        Rectangle st = ScrollTrack();
+        Point[] candidates = {
+            new Point(b.X + 4, b.Y + b.Height / 2),
+            new Point(b.Right - 5, b.Y + b.Height / 2),
+            new Point(b.X + b.Width / 2, b.Y + 4),
+            new Point(b.X + b.Width / 2, b.Bottom - 5)
+        };
+        for (int i = 0; i < candidates.Length; i++) {
+            Point pt = candidates[i];
+            if (!b.Contains(pt) || ds.Contains(pt) || st.Contains(pt)) continue;
+            if ((bool)Run("ContainsShelfPoint", pt) && !(bool)Run("RailHit", pt) && (int)Run("Hit", pt) == -1)
+                return pt;
+        }
+        throw new Exception("Could not find expanded margin client point inside " + b);
+    }
+
+    static Point FindExpandedHandleClientPoint() {
+        Rectangle ds = (Rectangle)Get("dragStrip");
+        Rectangle st = ScrollTrack();
+        Point[] candidates = {
+            new Point(ds.X + ds.Width / 2, ds.Y + 2),
+            new Point(ds.X + 2, ds.Y + ds.Height / 2),
+            new Point(ds.X + ds.Width / 2, ds.Bottom - 3),
+            new Point(ds.Right - 3, ds.Y + ds.Height / 2),
+            RectCenter(ds)
+        };
+        for (int i = 0; i < candidates.Length; i++) {
+            Point pt = candidates[i];
+            if (!ds.Contains(pt) || st.Contains(pt)) continue;
+            if ((bool)Run("ContainsShelfPoint", pt) && (bool)Run("RailHit", pt) && (int)Run("Hit", pt) == -1)
+                return pt;
+        }
+        throw new Exception("Could not find expanded handle client point inside " + ds);
+    }
+
+    static Dictionary<string, string> SnapshotBankContents() {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        FileSystemInfo[] items = (FileSystemInfo[])Get("files");
+        for (int i = 0; i < items.Length; i++) {
+            FileSystemInfo item = items[i];
+            if (item is FileInfo && File.Exists(item.FullName))
+                map[item.Name] = File.ReadAllText(item.FullName);
+        }
+        return map;
+    }
+
+    static void VerifyBankContentsUnchanged(Dictionary<string, string> expected, string label) {
+        FileSystemInfo[] items = (FileSystemInfo[])Get("files");
+        Check(items.Length == expected.Count, label + " bank item count preserved (" + items.Length + ")");
+        for (int i = 0; i < items.Length; i++) {
+            FileSystemInfo item = items[i];
+            string expectedText;
+            Check(expected.TryGetValue(item.Name, out expectedText), label + " bank item present: " + item.Name);
+            Check(File.Exists(item.FullName) && File.ReadAllText(item.FullName) == expectedText,
+                label + " bank item contents preserved: " + item.Name);
+        }
+    }
+
+    static void AssertFakeMiniCodexOnly(Form panel, List<FakeMiniCodexForm> created, string label) {
+        if (panel == null) return;
+        Check(panel is FakeMiniCodexForm && panel.GetType().Name != "ChatPanel" && created.Contains((FakeMiniCodexForm)panel),
+            label + " uses injected FakeMiniCodexForm (real ChatPanel never loaded)");
+    }
+
+    static void RunMiniCodexTests(Rectangle a) {
+        string codexRoot = Path.GetFullPath(@"work\minicodex" + Guid.NewGuid().ToString("N"));
+        string srcDir = Directory.CreateDirectory(Path.Combine(codexRoot, "src")).FullName;
+        string txt1 = Path.Combine(srcDir, "alpha.txt");
+        string txt2 = Path.Combine(srcDir, "bravo.txt");
+        string note1 = Path.Combine(srcDir, "snippet.fbnote");
+        string txt3 = Path.Combine(srcDir, "delta.txt");
+        File.WriteAllText(txt1, "Alpha content");
+        File.WriteAllText(txt2, "Bravo content");
+        File.WriteAllText(note1, "Safe note content");
+        File.WriteAllText(txt3, "Delta overflow content");
+
+        int factoryCalls = 0;
+        var createdPanels = new List<FakeMiniCodexForm>();
+        Point virtualCursor = Point.Empty;
+
+        Open(codexRoot);
+        try {
+            Check(t.GetField("chatPanel", flags | BindingFlags.Public) != null, "Shelf.chatPanel field exists");
+            Check(t.GetProperty("ChatVisible", flags | BindingFlags.Public) != null, "Shelf.ChatVisible property exists");
+            Check(t.GetMethod("ToggleChat", flags | BindingFlags.Public) != null, "Shelf.ToggleChat() method exists");
+            Check(t.GetField("chatPanelFactory", flags | BindingFlags.Public) != null, "Shelf.chatPanelFactory field exists");
+
+            SetAny("chatPanelFactory", (Func<Form>)(() => {
+                factoryCalls++;
+                var form = new FakeMiniCodexForm();
+                createdPanels.Add(form);
+                return form;
+            }));
+            Set("cursorPositionProvider", (Func<Point>)(() => virtualCursor));
+
+            Check(GetAny("chatPanel") == null && !BoolProp("ChatVisible") && factoryCalls == 0,
+                "Mini Codex starts lazy-uncreated and hidden");
+
+            // 1) ToggleChat(), working area fit, linger immunity, Hide(), and instance reuse
+            Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
+            RunAny("ToggleChat");
+            Application.DoEvents();
+            Form panel = GetAny("chatPanel") as Form;
+            AssertFakeMiniCodexOnly(panel, createdPanels, "First ToggleChat");
+            Check(factoryCalls == 1 && createdPanels.Count == 1, "chatPanelFactory invoked once");
+            Check(BoolProp("ChatVisible") && panel != null && panel.Visible, "ToggleChat opens Mini Codex panel");
+            Rectangle panelRect = LiveFormBounds(panel);
+            Check(panelRect.Width > 0 && panelRect.Height > 0 && a.Contains(panelRect),
+                "Mini Codex panel opens inside working area (" + panelRect + ")");
+
+            Pump(550);
+            Check(BoolProp("ChatVisible") && panel.Visible,
+                "Mini Codex stays visible past shelf linger timer");
+
+            RunAny("ToggleChat");
+            Application.DoEvents();
+            Check(!BoolProp("ChatVisible") && !panel.Visible && !panel.IsDisposed && factoryCalls == 1,
+                "Second ToggleChat hides Mini Codex via Hide() without disposing");
+
+            RunAny("ToggleChat");
+            Application.DoEvents();
+            Check(BoolProp("ChatVisible") && panel.Visible && ReferenceEquals(GetAny("chatPanel"), createdPanels[0]) && factoryCalls == 1,
+                "Third ToggleChat reuses same FakeMiniCodexForm instance");
+
+            // Direct Hide() on panel syncs ChatVisible and reopens on first toggle
+            panel.Hide();
+            Application.DoEvents();
+            Check(!BoolProp("ChatVisible") && !panel.Visible && !panel.IsDisposed,
+                "Direct panel.Hide() updates ChatVisible to false");
+            RunAny("ToggleChat");
+            Application.DoEvents();
+            Check(BoolProp("ChatVisible") && panel.Visible && ReferenceEquals(GetAny("chatPanel"), createdPanels[0]) && factoryCalls == 1,
+                "ToggleChat reopens immediately after direct Hide() reusing same panel");
+            RunAny("ToggleChat");
+            Application.DoEvents();
+            Check(!BoolProp("ChatVisible") && !panel.Visible, "Mini Codex closed before handle tests");
+
+            // 2) Double-click bare handle (collapsed, mid-expansion, expanded) toggles Mini Codex
+            Run("Expand", false);
+            PumpUntil(() => !AnimEnabled() && (double)Get("openness") == 0.0, 500);
+            Point bareCollapsedCenter = RectCenter(LiveBounds());
+            virtualCursor = bareCollapsedCenter;
+
+            SendSingleClickScreen(bareCollapsedCenter);
+            Check(!BoolProp("ChatVisible") && !panel.Visible && factoryCalls == 1,
+                "Single-click bare handle does not open Mini Codex");
+            Run("Expand", false);
+            PumpUntil(() => !AnimEnabled() && (double)Get("openness") == 0.0, 500);
+
+            SendDoubleClickScreen(bareCollapsedCenter);
+            AssertFakeMiniCodexOnly(GetAny("chatPanel") as Form, createdPanels, "Bare collapsed handle double-click");
+            Check(BoolProp("ChatVisible") && panel.Visible && factoryCalls == 1,
+                "Double-click bare collapsed handle opens Mini Codex");
+
+            SendDoubleClickScreen(bareCollapsedCenter);
+            Check(!BoolProp("ChatVisible") && !panel.Visible && !panel.IsDisposed && factoryCalls == 1,
+                "Second double-click on handle hides Mini Codex");
+
+            // Mid-expansion double-click on bare handle
+            Run("Expand", false);
+            PumpUntil(() => !AnimEnabled() && (double)Get("openness") == 0.0, 500);
+            Run("Expand", true);
+            Pump(45);
+            Check(AnimEnabled(), "Bare handle is mid-expansion before double-click");
+            SendDoubleClickScreen(bareCollapsedCenter);
+            Check(BoolProp("ChatVisible") && panel.Visible && factoryCalls == 1,
+                "Double-click bare handle mid-expansion opens Mini Codex");
+
+            // Shelf stays collapsed while Mini Codex is open; double-click thin rail closes Mini Codex
+            Run("Expand", true);
+            PumpUntil(() => !AnimEnabled(), 500);
+            Check(!(bool)Get("expanded") && (double)Get("openness") == 0.0,
+                "Shelf stays collapsed while Mini Codex is open");
+            SendDoubleClickScreen(bareCollapsedCenter);
+            Check(!BoolProp("ChatVisible") && !panel.Visible,
+                "Double-click thin rail hides Mini Codex");
+
+            // 3) Panel stays within working area across all 4 edges and 4 corners
+            Point[] edgeAndCornerPts = {
+                new Point(a.Left, a.Top + a.Height / 2),
+                new Point(a.Right - 1, a.Top + a.Height / 2),
+                new Point(a.Left + a.Width / 2, a.Top),
+                new Point(a.Left + a.Width / 2, a.Bottom - 1),
+                new Point(a.Left, a.Top),
+                new Point(a.Right - 1, a.Top),
+                new Point(a.Left, a.Bottom - 1),
+                new Point(a.Right - 1, a.Bottom - 1)
+            };
+            for (int i = 0; i < edgeAndCornerPts.Length; i++) {
+                Run("Expand", false);
+                PumpUntil(() => !AnimEnabled(), 500);
+                Run("MoveTo", edgeAndCornerPts[i]);
+                RunAny("ToggleChat");
+                Pump(40);
+                Rectangle pb = LiveFormBounds(panel);
+                Check(BoolProp("ChatVisible") && panel.Visible && pb.Width > 0 && pb.Height > 0 && a.Contains(pb),
+                    "Mini Codex fits inside working area at dock point " + i + " (" + pb + ")");
+                RunAny("ToggleChat");
+                Application.DoEvents();
+                Check(!BoolProp("ChatVisible") && !panel.Visible, "Mini Codex hides at dock point " + i);
+            }
+            Check(factoryCalls == 1, "Same FakeMiniCodexForm reused across all edges and corners");
+
+            // 4) Regular file input never triggers Mini Codex & preserves bank contents
+            Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
+            Run("Expand", false);
+            PumpUntil(() => !AnimEnabled(), 500);
+
+            int hiddenBeforeFileInput = createdPanels[0].HiddenCount;
+            var dropThree = new DragEventArgs(
+                new DataObject(DataFormats.FileDrop, new[] { txt1, note1, txt2 }),
+                0, 0, 0, DragDropEffects.Copy, DragDropEffects.None);
+            Run("OnDragEnter", dropThree);
+            Run("OnDragDrop", dropThree);
+            PumpUntil(() => ((FileSystemInfo[])Get("files")).Length == 3, 3000);
+            Check(!BoolProp("ChatVisible") && !panel.Visible && factoryCalls == 1,
+                "Drag-and-drop file import does not trigger Mini Codex");
+
+            Dictionary<string, string> expectedBank = SnapshotBankContents();
+            Check(expectedBank.Count == 3, "Mini Codex test bank holds 3 imported items");
+
+            Run("Expand", true);
+            PumpUntil(() => !AnimEnabled(), 500);
+            FileSystemInfo[] curFiles = (FileSystemInfo[])Get("files");
+            int noteSlot = -1;
+            int txtSlot = -1;
+            for (int i = 0; i < curFiles.Length; i++) {
+                if (curFiles[i].Name.EndsWith(".fbnote", StringComparison.OrdinalIgnoreCase)) noteSlot = i;
+                else if (txtSlot < 0) txtSlot = i;
+            }
+            Check(noteSlot >= 0 && txtSlot >= 0, "Bank contains both .fbnote and .txt cards");
+
+            Rectangle txtCardRect = (Rectangle)Run("CardRect", txtSlot);
+            Point txtClient = RectCenter(txtCardRect);
+            Point txtScreen = new Point(LiveBounds().X + txtClient.X, LiveBounds().Y + txtClient.Y);
+
+            // Single-click file card + drag initiation (Mode.File)
+            SendSingleClickScreen(txtScreen);
+            Check(!BoolProp("ChatVisible") && !panel.Visible, "Single-click on file card does not trigger Mini Codex");
+            Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, txtClient.X, txtClient.Y, 0));
+            Check(Get("mode").ToString() == "File", "Regular file card press still enters File mode");
+            Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, txtClient.X, txtClient.Y, 0));
+            Check(!BoolProp("ChatVisible") && !panel.Visible, "File press/release does not trigger Mini Codex");
+
+            // Double-click .fbnote card (safe from Explorer spawn) never triggers Mini Codex
+            Rectangle noteCardRect = (Rectangle)Run("CardRect", noteSlot);
+            Point noteClient = RectCenter(noteCardRect);
+            Point noteScreen = new Point(LiveBounds().X + noteClient.X, LiveBounds().Y + noteClient.Y);
+            SendDoubleClickScreen(noteScreen);
+            Check(!BoolProp("ChatVisible") && !panel.Visible, "Double-click on .fbnote file card does not trigger Mini Codex");
+
+            // Wheel on card & margin never triggers Mini Codex
+            Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, txtClient.X, txtClient.Y, 120));
+            Point marginClient = FindExpandedMarginClientPoint();
+            Run("OnMouseWheel", new MouseEventArgs(MouseButtons.None, 0, marginClient.X, marginClient.Y, -120));
+            Check(!BoolProp("ChatVisible") && !panel.Visible, "Mouse wheel on file or margin does not trigger Mini Codex");
+
+            // Drag handle to move shelf never triggers Mini Codex
+            Point handleClient = FindExpandedHandleClientPoint();
+            Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, handleClient.X, handleClient.Y, 0));
+            Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, handleClient.X, handleClient.Y + 24, 0));
+            Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, handleClient.X, handleClient.Y + 24, 0));
+            PumpUntil(() => !AnimEnabled(), 400);
+            Check(!BoolProp("ChatVisible") && !panel.Visible, "Dragging handle to move shelf does not trigger Mini Codex");
+            Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
+
+            // Right-click context menu open/close never triggers Mini Codex
+            Run("Expand", true);
+            PumpUntil(() => !AnimEnabled(), 500);
+            Run("MenuAt", txtClient, txtSlot);
+            Application.DoEvents();
+            var ctxMenu = (ContextMenuStrip)Get("menu");
+            Check(ctxMenu.Visible && !BoolProp("ChatVisible"), "Opening context menu does not trigger Mini Codex");
+            ctxMenu.Close();
+            Application.DoEvents();
+            Check(!BoolProp("ChatVisible"), "Closing context menu does not trigger Mini Codex");
+
+            // Consumed music card click never triggers Mini Codex
+            Set("simulatedMusicAvailable", true);
+            Set("musicClickHook", (Func<Point, Rectangle, bool>)((pt, rect) => rect.Contains(pt)));
+            Run("SyncMusicState");
+            Run("Expand", true);
+            PumpUntil(() => !AnimEnabled(), 500);
+            Point musicCenter = RectCenter((Rectangle)Run("CardRect", 0));
+            Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, musicCenter.X, musicCenter.Y, 0));
+            Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, musicCenter.X, musicCenter.Y, 0));
+            Check(!BoolProp("ChatVisible") && !panel.Visible, "Consumed music click does not trigger Mini Codex");
+            Set("musicClickHook", null);
+            Set("simulatedMusicAvailable", false);
+            Run("SyncMusicState");
+
+            // Import 4th item to activate scrollbar, then click/drag scrollbar without triggering Mini Codex
+            var dropFourth = new DragEventArgs(
+                new DataObject(DataFormats.FileDrop, new[] { txt3 }),
+                0, 0, 0, DragDropEffects.Copy, DragDropEffects.None);
+            Run("OnDragEnter", dropFourth);
+            Run("OnDragDrop", dropFourth);
+            PumpUntil(() => ((FileSystemInfo[])Get("files")).Length == 4, 3000);
+            expectedBank = SnapshotBankContents();
+            Check(expectedBank.Count == 4, "Mini Codex test bank holds 4 items after overflow import");
+
+            Run("Expand", true);
+            PumpUntil(() => !AnimEnabled(), 500);
+            Rectangle sbTrack = ScrollTrack();
+            Rectangle sbThumb = ScrollThumb();
+            Check(!sbTrack.IsEmpty && !sbThumb.IsEmpty, "Scrollbar active for 4-item bank");
+            Point sbThumbCenter = RectCenter(sbThumb);
+            Point sbEnd = TrackPointAt(sbTrack, true, 1.0);
+            Run("OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, sbThumbCenter.X, sbThumbCenter.Y, 0));
+            Run("OnMouseMove", new MouseEventArgs(MouseButtons.Left, 0, sbEnd.X, sbEnd.Y, 0));
+            Run("OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, sbEnd.X, sbEnd.Y, 0));
+            Check(!BoolProp("ChatVisible") && !panel.Visible && createdPanels[0].HiddenCount == hiddenBeforeFileInput,
+                "Scrollbar drag does not trigger Mini Codex");
+            Set("first", 0);
+            Run("PresentFrame");
+
+            // 5) Double-click expanded margin, handle, scrollbar-center strip, and context menu toggle Mini Codex; shelf stays collapsed while open
+            Run("Expand", true);
+            PumpUntil(() => !AnimEnabled(), 500);
+            marginClient = FindExpandedMarginClientPoint();
+            Point marginScreen = new Point(LiveBounds().X + marginClient.X, LiveBounds().Y + marginClient.Y);
+            SendDoubleClickScreen(marginScreen);
+            Check(BoolProp("ChatVisible") && panel.Visible && factoryCalls == 1,
+                "Double-click expanded margin opens Mini Codex");
+
+            // While Mini Codex is open, shelf collapses and stays collapsed on Expand/OnMouseEnter
+            Run("Expand", true);
+            Run("OnMouseEnter", EventArgs.Empty);
+            PumpUntil(() => !AnimEnabled() && (double)Get("openness") == 0.0, 500);
+            Rectangle collapsedWhileChat = LiveBounds();
+            Check(!(bool)Get("expanded") && collapsedWhileChat.Width == 18 && collapsedWhileChat.Height == 160,
+                "Shelf remains collapsed thin rail while Mini Codex is visible");
+
+            // Double-click collapsed thin rail hides Mini Codex and restores normal shelf
+            SendDoubleClickScreen(RectCenter(collapsedWhileChat));
+            Check(!BoolProp("ChatVisible") && !panel.Visible && !panel.IsDisposed,
+                "Double-click collapsed thin rail hides Mini Codex");
+
+            // Normal shelf restored: expanding works and .fbnote card double-click still does not open Mini Codex
+            Run("Expand", true);
+            PumpUntil(() => !AnimEnabled(), 500);
+            Check((bool)Get("expanded") && LiveBounds().Width > 100, "Normal shelf expands again after Mini Codex hidden");
+            curFiles = (FileSystemInfo[])Get("files");
+            int visibleNoteIdx = -1;
+            int firstIdx = (int)Get("first");
+            for (int slot = 0; slot < Prop("CardCount"); slot++) {
+                int fileIdx = firstIdx + slot;
+                if (fileIdx < curFiles.Length && curFiles[fileIdx].Name.EndsWith(".fbnote", StringComparison.OrdinalIgnoreCase)) {
+                    visibleNoteIdx = slot;
+                    break;
+                }
+            }
+            if (visibleNoteIdx >= 0) {
+                Point openNoteClient = RectCenter((Rectangle)Run("CardRect", visibleNoteIdx));
+                Point openNoteScreen = new Point(LiveBounds().X + openNoteClient.X, LiveBounds().Y + openNoteClient.Y);
+                SendDoubleClickScreen(openNoteScreen);
+                Check(!BoolProp("ChatVisible") && !panel.Visible,
+                    "Double-click .fbnote card after restore does not open Mini Codex");
+            }
+
+            // Double-click expanded handle (outside scrollbar) with files toggles Mini Codex ON and thin rail toggles OFF
+            Run("Expand", true);
+            PumpUntil(() => !AnimEnabled(), 500);
+            handleClient = FindExpandedHandleClientPoint();
+            Point handleScreen = new Point(LiveBounds().X + handleClient.X, LiveBounds().Y + handleClient.Y);
+            SendDoubleClickScreen(handleScreen);
+            Check(BoolProp("ChatVisible") && panel.Visible && factoryCalls == 1,
+                "Double-click expanded handle with files opens Mini Codex");
+            PumpUntil(() => !AnimEnabled() && (double)Get("openness") == 0.0, 500);
+            SendDoubleClickScreen(RectCenter(LiveBounds()));
+            Check(!BoolProp("ChatVisible") && !panel.Visible,
+                "Second double-click on thin rail hides Mini Codex");
+
+            // Double-click original center of bar (overlapping scrollbar at full expansion) opens Mini Codex
+            Run("Expand", true);
+            PumpUntil(() => !AnimEnabled(), 500);
+            Rectangle sbCenterTrack = ScrollTrack();
+            Point sbCenterClient = RectCenter(sbCenterTrack);
+            Check((bool)Run("RailHit", sbCenterClient) && sbCenterTrack.Contains(sbCenterClient),
+                "Scrollbar center overlaps expanded dragStrip");
+            Point sbCenterScreen = new Point(LiveBounds().X + sbCenterClient.X, LiveBounds().Y + sbCenterClient.Y);
+            SendDoubleClickScreen(sbCenterScreen);
+            Check(BoolProp("ChatVisible") && panel.Visible && factoryCalls == 1,
+                "Double-click at scrollbar center of expanded bar opens Mini Codex");
+            PumpUntil(() => !AnimEnabled() && (double)Get("openness") == 0.0, 500);
+            SendDoubleClickScreen(RectCenter(LiveBounds()));
+            Check(!BoolProp("ChatVisible") && !panel.Visible,
+                "Thin rail closes Mini Codex after scrollbar-center double-click");
+
+            // Double-click during expansion animation with files toggles Mini Codex
+            Run("Expand", false);
+            PumpUntil(() => !AnimEnabled() && (double)Get("openness") == 0.0, 500);
+            Point railCenterMid = RectCenter(LiveBounds());
+            Run("Expand", true);
+            Pump(45);
+            Check(AnimEnabled(), "Shelf with files is mid-expansion before double-click");
+            SendDoubleClickScreen(railCenterMid);
+            Check(BoolProp("ChatVisible") && panel.Visible && factoryCalls == 1,
+                "Double-click bar during file expansion opens Mini Codex");
+            PumpUntil(() => !AnimEnabled() && (double)Get("openness") == 0.0, 500);
+            SendDoubleClickScreen(RectCenter(LiveBounds()));
+            Check(!BoolProp("ChatVisible") && !panel.Visible,
+                "Thin rail closes Mini Codex after mid-expansion toggle");
+
+            // Context menu fallback option toggles Mini Codex
+            Run("MenuAt", new Point(4, 4), -1);
+            Application.DoEvents();
+            var codexMenu = (ContextMenuStrip)Get("menu");
+            ToolStripItem codexMenuItem = null;
+            foreach (ToolStripItem mi in codexMenu.Items) {
+                if (mi.Text != null && mi.Text.IndexOf("Mini Codex", StringComparison.OrdinalIgnoreCase) >= 0) {
+                    codexMenuItem = mi;
+                    break;
+                }
+            }
+            Check(codexMenuItem != null, "Context menu includes Mini Codex fallback item");
+            codexMenuItem.PerformClick();
+            Application.DoEvents();
+            Check(BoolProp("ChatVisible") && panel.Visible, "Context menu Mini Codex item opens panel");
+            RunAny("ToggleChat");
+            Application.DoEvents();
+            Check(!BoolProp("ChatVisible") && !panel.Visible, "ToggleChat hides panel after context menu open");
+
+            // Expanded shelf across all 4 edges with files keeps Mini Codex inside working area
+            Point[] fourEdges = {
+                new Point(a.Left, a.Top + a.Height / 2),
+                new Point(a.Right - 1, a.Top + a.Height / 2),
+                new Point(a.Left + a.Width / 2, a.Top),
+                new Point(a.Left + a.Width / 2, a.Bottom - 1)
+            };
+            for (int e = 0; e < fourEdges.Length; e++) {
+                Run("MoveTo", fourEdges[e]);
+                Run("Expand", true);
+                PumpUntil(() => !AnimEnabled(), 500);
+                RunAny("ToggleChat");
+                Pump(40);
+                Rectangle pb = LiveFormBounds(panel);
+                Check(BoolProp("ChatVisible") && panel.Visible && a.Contains(pb),
+                    "Expanded shelf Mini Codex stays inside working area on edge " + e + " (" + pb + ")");
+                RunAny("ToggleChat");
+                Application.DoEvents();
+                Check(!BoolProp("ChatVisible") && !panel.Visible, "Expanded edge " + e + " Mini Codex hidden");
+            }
+            VerifyBankContentsUnchanged(expectedBank, "After margin/handle/edge Mini Codex toggles");
+
+            // 6) Hotkey isolation when Mini Codex is open
+            Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
+            Run("Expand", true);
+            PumpUntil(() => !AnimEnabled(), 500);
+            const int pasteHotkeyId = 0x4642;
+            const int deleteHotkeyId = 0x4643;
+            const uint modControl = 0x0002;
+            const uint modNoRepeat = 0x4000;
+
+            using (var probeWin = new Form()) {
+                probeWin.FormBorderStyle = FormBorderStyle.None;
+                probeWin.ShowInTaskbar = false;
+                probeWin.StartPosition = FormStartPosition.Manual;
+                probeWin.Bounds = new Rectangle(-10000, -10000, 10, 10);
+                probeWin.Show();
+                Application.DoEvents();
+                bool canOwnOsDelete = TryProbeRegisterDeleteHotkey(probeWin.Handle);
+                bool canOwnOsPaste = TryProbeRegisterHotkey(probeWin.Handle, 0x7778, modControl | modNoRepeat, (uint)Keys.V);
+
+                Rectangle card0 = (Rectangle)Run("CardRect", 0);
+                Point card0Client = RectCenter(card0);
+                virtualCursor = new Point(LiveBounds().X + card0Client.X, LiveBounds().Y + card0Client.Y);
+                Run("OnMouseEnter", EventArgs.Empty);
+                Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, card0Client.X, card0Client.Y, 0));
+                Check((int)Get("hover") == 0, "Card 0 hovered before opening Mini Codex");
+                if (canOwnOsDelete) Check(HotkeyRegistered("deleteHotkey"), "Delete hotkey armed before Mini Codex opens");
+                if (canOwnOsPaste) Check(HotkeyRegistered("pasteHotkey"), "Paste hotkey armed before Mini Codex opens");
+
+                RunAny("ToggleChat");
+                Application.DoEvents();
+                var fakePanel = (FakeMiniCodexForm)panel;
+                fakePanel.Activate();
+                fakePanel.InputBox.Focus();
+                Application.DoEvents();
+
+                Check(BoolProp("ChatVisible") && fakePanel.Visible, "Mini Codex visible for hotkey isolation test");
+                Check(!HotkeyRegistered("deleteHotkey") && !HotkeyRegistered("pasteHotkey"),
+                    "Opening Mini Codex releases Shelf Delete and Paste hotkeys");
+                if (canOwnOsDelete) {
+                    Check(TryProbeRegisterDeleteHotkey(probeWin.Handle),
+                        "OS Delete hotkey free for Mini Codex while open");
+                }
+                if (canOwnOsPaste) {
+                    Check(TryProbeRegisterHotkey(probeWin.Handle, 0x7778, modControl | modNoRepeat, (uint)Keys.V),
+                        "OS Paste hotkey free for Mini Codex while open");
+                }
+
+                // Moving pointer over Shelf card 0 while Mini Codex is open/focused must not re-steal hotkeys
+                Message moveOverCard = Message.Create(f.Handle, 0x0200, IntPtr.Zero, MakeLParam(card0Client.X, card0Client.Y));
+                t.GetMethod("WndProc", flags).Invoke(f, new object[] { moveOverCard });
+                Application.DoEvents();
+                Check(!HotkeyRegistered("deleteHotkey") && !HotkeyRegistered("pasteHotkey"),
+                    "Pointer movement over Shelf while Mini Codex is open does not re-register hotkeys");
+                SendHotkeyMsg(deleteHotkeyId);
+                SendHotkeyMsg(pasteHotkeyId);
+                VerifyBankContentsUnchanged(expectedBank, "Blocked WM_HOTKEY while Mini Codex open");
+
+                // Hiding Mini Codex restores Shelf hotkey behavior on re-hover
+                fakePanel.Hide();
+                Application.DoEvents();
+                Check(!BoolProp("ChatVisible") && !fakePanel.Visible, "Hide() closes Mini Codex after hotkey isolation check");
+                Run("Expand", true);
+                PumpUntil(() => !AnimEnabled(), 500);
+                virtualCursor = new Point(LiveBounds().X + card0Client.X, LiveBounds().Y + card0Client.Y);
+                Run("OnMouseEnter", EventArgs.Empty);
+                Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, card0Client.X, card0Client.Y, 0));
+                if (canOwnOsDelete) Check(HotkeyRegistered("deleteHotkey"), "Delete hotkey restored after Mini Codex hidden");
+                if (canOwnOsPaste) Check(HotkeyRegistered("pasteHotkey"), "Paste hotkey restored after Mini Codex hidden");
+            }
+
+            // 7) No loss of bank contents across restart & no real ChatPanel ever loaded
+            Check(factoryCalls == 1 && createdPanels.Count == 1,
+                "Single FakeMiniCodexForm reused for entire Shelf lifetime");
+            VerifyBankContentsUnchanged(expectedBank, "Before Shelf restart");
+
+            f.Close();
+            Check(panel.IsDisposed, "Closing Shelf disposes lazy Mini Codex panel");
+            Open(codexRoot);
+            VerifyBankContentsUnchanged(expectedBank, "After Shelf restart");
+            Check(GetAny("chatPanel") == null && !BoolProp("ChatVisible"),
+                "Restarted Shelf starts with Mini Codex uncreated and hidden");
         } finally {
             if (f != null && !f.IsDisposed) f.Close();
         }
