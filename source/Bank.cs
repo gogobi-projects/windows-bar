@@ -15,6 +15,7 @@ internal sealed class Bank
     internal const int MaxClipboardImageBytes = 64 * 1024 * 1024;
     internal const int MaxImageDimension = 16384;
     internal const long MaxImagePixels = 64L * 1024 * 1024;
+    internal const string NoteExtension = ".fbnote";
     static readonly byte[] PngSignature = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
 
     internal interface IPasteDataObject
@@ -286,7 +287,83 @@ internal sealed class Bank
     {
         if (string.IsNullOrEmpty(text))
             throw new ArgumentException("Clipboard does not contain text.", "text");
-        return AddGeneratedFile(new UTF8Encoding(false).GetBytes(text), "Text ", ".txt", textSequence);
+        return AddGeneratedFile(new UTF8Encoding(false).GetBytes(text), "Note ", NoteExtension, textSequence);
+    }
+
+    internal static bool IsNoteFile(FileSystemInfo item)
+    {
+        return item != null && !(item is DirectoryInfo) &&
+            string.Equals(item.Extension, NoteExtension, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool TryReadNoteText(string path, out string text)
+    {
+        bool truncated;
+        return TryReadNoteStream(path, 0, out text, out truncated);
+    }
+
+    internal static bool TryReadNoteTextPrefix(string path, int maxChars, out string text, out bool truncated)
+    {
+        if (maxChars <= 0)
+        {
+            text = string.Empty;
+            truncated = false;
+            return false;
+        }
+        return TryReadNoteStream(path, maxChars, out text, out truncated);
+    }
+
+    static bool TryReadNoteStream(string path, int maxChars, out string text, out bool truncated)
+    {
+        text = null;
+        truncated = false;
+        if (string.IsNullOrEmpty(path)) return false;
+
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists || (info.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Offline)) != 0)
+                return false;
+
+            using (var fs = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                4096,
+                FileOptions.SequentialScan))
+            using (var sr = new StreamReader(fs, new UTF8Encoding(false, true), false, 1024))
+            {
+                if (maxChars <= 0)
+                {
+                    text = sr.ReadToEnd();
+                    return true;
+                }
+
+                var buf = new char[maxChars + 1];
+                int total = 0;
+                while (total < buf.Length)
+                {
+                    int read = sr.Read(buf, total, buf.Length - total);
+                    if (read <= 0) break;
+                    total += read;
+                }
+                if (total > maxChars)
+                {
+                    truncated = true;
+                    total = maxChars;
+                    if (total > 0 && char.IsHighSurrogate(buf[total - 1]))
+                        total--;
+                }
+                text = new string(buf, 0, total);
+                return true;
+            }
+        }
+        catch (ArgumentException) { return false; }
+        catch (NotSupportedException) { return false; }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+        catch (System.Security.SecurityException) { return false; }
     }
 
     public FileSystemInfo AddPng(byte[] pngBytes)

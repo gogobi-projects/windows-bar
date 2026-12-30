@@ -433,6 +433,45 @@ class DropTest
         Assert(oversizedTextOnly == null, "CreateTextOnly rejects oversized .txt");
     }
 
+    static void AssertPlainTextOnlyObject(DataObject textOnly, string expectedText, string label)
+    {
+        Assert(textOnly != null, label + ": DataObject is non-null");
+
+        // Must expose NO FileDrop / CF_HDROP / System.String / OLE objects
+        Assert(!textOnly.GetDataPresent(DataFormats.FileDrop), label + ": exposes no FileDrop");
+        Assert(!textOnly.ContainsFileDropList(), label + ": ContainsFileDropList is false");
+        Assert(!textOnly.GetDataPresent("System.String"), label + ": exposes no System.String");
+
+        string[] managedFalse = textOnly.GetFormats(false);
+        string[] managedTrue = textOnly.GetFormats(true);
+        string[] managedDefault = textOnly.GetFormats();
+        Assert(managedFalse.Length == 2 && managedFalse[0] == DataFormats.UnicodeText && managedFalse[1] == DataFormats.Text,
+            label + ": GetFormats(false) must be strictly [UnicodeText, Text]");
+        Assert(managedTrue.Length == 2 && managedTrue[0] == DataFormats.UnicodeText && managedTrue[1] == DataFormats.Text,
+            label + ": GetFormats(true) must be strictly [UnicodeText, Text]");
+        Assert(managedDefault.Length == 2 && managedDefault[0] == DataFormats.UnicodeText && managedDefault[1] == DataFormats.Text,
+            label + ": GetFormats() must be strictly [UnicodeText, Text]");
+
+        // Managed UnicodeText & Text
+        Assert(textOnly.ContainsText(), label + ": ContainsText");
+        Assert(textOnly.GetText() == expectedText, label + ": GetText");
+        Assert(textOnly.GetDataPresent(DataFormats.UnicodeText), label + ": GetDataPresent(UnicodeText)");
+        Assert(textOnly.GetDataPresent(DataFormats.Text), label + ": GetDataPresent(Text)");
+        Assert((textOnly.GetData(DataFormats.UnicodeText) as string) == expectedText, label + ": GetData(UnicodeText)");
+        Assert((textOnly.GetData(DataFormats.Text) as string) == expectedText, label + ": GetData(Text)");
+
+        // Native COM formats: strictly CF_UNICODETEXT then CF_TEXT
+        List<short> cfs = ReadNativeFormats(textOnly);
+        Assert(cfs.Count == 2 && cfs[0] == CF_UNICODETEXT && cfs[1] == CF_TEXT,
+            label + ": native formats must be strictly [CF_UNICODETEXT, CF_TEXT]");
+
+        ComIDataObject com = (ComIDataObject)textOnly;
+        FORMATETC hdropFmt = MakeFormat(CF_HDROP);
+        Assert(com.QueryGetData(ref hdropFmt) != S_OK, label + ": QueryGetData(CF_HDROP) rejected");
+        Assert(ReadNativeUnicodeText(com) == expectedText, label + ": native CF_UNICODETEXT");
+        Assert(ReadNativeAnsiText(com) != null, label + ": native CF_TEXT");
+    }
+
     static void TestCreateTextOnly(string root)
     {
         Assert(ConfirmedDropData.CreateTextOnly(null) == null, "CreateTextOnly(null) -> null");
@@ -444,37 +483,73 @@ class DropTest
         File.WriteAllText(path, sample, new UTF8Encoding(true));
 
         DataObject textOnly = ConfirmedDropData.CreateTextOnly(path);
-        Assert(textOnly != null, "CreateTextOnly returns DataObject for valid .txt");
+        AssertPlainTextOnlyObject(textOnly, sample, "CreateTextOnly(.txt)");
+    }
 
-        // Must expose NO FileDrop / CF_HDROP
-        Assert(!textOnly.GetDataPresent(DataFormats.FileDrop), "CreateTextOnly exposes no FileDrop");
-        Assert(!textOnly.ContainsFileDropList(), "CreateTextOnly ContainsFileDropList is false");
-        string[] allManaged = textOnly.GetFormats(true);
-        for (int i = 0; i < allManaged.Length; i++)
+    static void TestFbnoteTextOnly(string root)
+    {
+        Assert(ConfirmedDropData.CreateTextOnly(Path.Combine(root, "missing.fbnote")) == null, "CreateTextOnly(missing.fbnote) -> null");
+
+        string sample = "Note line 1 \u00E9\u00E0\u00FC\r\nNote line 2 \u4E16\u754C \uD83D\uDE80";
+        string notePath = Path.Combine(root, "snippet.fbnote");
+        File.WriteAllText(notePath, sample, new UTF8Encoding(false));
+        AssertPlainTextOnlyObject(ConfirmedDropData.CreateTextOnly(notePath), sample, "CreateTextOnly(.fbnote)");
+
+        string upperNotePath = Path.Combine(root, "upper.FBNOTE");
+        File.WriteAllText(upperNotePath, sample, new UTF8Encoding(false));
+        AssertPlainTextOnlyObject(ConfirmedDropData.CreateTextOnly(upperNotePath), sample, "CreateTextOnly(.FBNOTE)");
+
+        string emptyNotePath = Path.Combine(root, "empty.fbnote");
+        File.WriteAllBytes(emptyNotePath, new byte[0]);
+        AssertPlainTextOnlyObject(ConfirmedDropData.CreateTextOnly(emptyNotePath), string.Empty, "empty .fbnote");
+
+        // Notes support pasted sizes beyond the 1 MiB .txt limit
+        int largeBytesTarget = ConfirmedDropData.MaxTextBytes + 256 * 1024;
+        StringBuilder sb = new StringBuilder(largeBytesTarget + 64);
+        string block = "Note-chunk-\u00E9-\u65E5\u672C\u8A9E\r\n";
+        while (Encoding.UTF8.GetByteCount(sb.ToString()) <= largeBytesTarget)
+            sb.Append(block);
+        string largeText = sb.ToString();
+        string largeNotePath = Path.Combine(root, "large.fbnote");
+        File.WriteAllText(largeNotePath, largeText, new UTF8Encoding(false));
+        Assert(new FileInfo(largeNotePath).Length > ConfirmedDropData.MaxTextBytes, "large .fbnote exceeds 1 MiB");
+        AssertPlainTextOnlyObject(ConfirmedDropData.CreateTextOnly(largeNotePath), largeText, "large >1MiB .fbnote");
+
+        // Invalid UTF-8, directory, locked, and oversized >MaxNoteBytes .fbnote return null
+        string badUtf8Note = Path.Combine(root, "bad-utf8.fbnote");
+        File.WriteAllBytes(badUtf8Note, new byte[] { 0xC3, 0x28, 0x80, 0xFF });
+        Assert(ConfirmedDropData.CreateTextOnly(badUtf8Note) == null, "CreateTextOnly rejects invalid UTF-8 .fbnote");
+
+        string dirNote = Path.Combine(root, "folder.fbnote");
+        Directory.CreateDirectory(dirNote);
+        Assert(ConfirmedDropData.CreateTextOnly(dirNote) == null, "CreateTextOnly rejects directory .fbnote");
+
+        string lockedNote = Path.Combine(root, "locked.fbnote");
+        File.WriteAllText(lockedNote, "locked note", new UTF8Encoding(false));
+        using (FileStream locker = new FileStream(lockedNote, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         {
-            Assert(allManaged[i] != DataFormats.FileDrop && allManaged[i] != "FileNameW" && allManaged[i] != "FileName",
-                "CreateTextOnly managed formats must not include " + allManaged[i]);
+            Assert(ConfirmedDropData.CreateTextOnly(lockedNote) == null, "CreateTextOnly rejects locked .fbnote");
         }
 
-        // Managed UnicodeText & Text
-        Assert(textOnly.ContainsText(), "CreateTextOnly ContainsText");
-        Assert(textOnly.GetText() == sample, "CreateTextOnly GetText");
-        Assert(textOnly.GetDataPresent(DataFormats.UnicodeText), "CreateTextOnly GetDataPresent(UnicodeText)");
-        Assert(textOnly.GetDataPresent(DataFormats.Text), "CreateTextOnly GetDataPresent(Text)");
-        Assert((textOnly.GetData(DataFormats.UnicodeText) as string) == sample, "CreateTextOnly GetData(UnicodeText)");
-        Assert((textOnly.GetData(DataFormats.Text) as string) == sample, "CreateTextOnly GetData(Text)");
-
-        // Native COM formats: CF_UNICODETEXT & CF_TEXT present, CF_HDROP absent
-        List<short> cfs = ReadNativeFormats(textOnly);
-        Assert(!cfs.Contains(CF_HDROP), "CreateTextOnly native formats must not contain CF_HDROP");
-        Assert(cfs.Contains(CF_UNICODETEXT), "CreateTextOnly native formats must contain CF_UNICODETEXT");
-        Assert(cfs.Contains(CF_TEXT), "CreateTextOnly native formats must contain CF_TEXT");
-
-        ComIDataObject com = (ComIDataObject)textOnly;
-        FORMATETC hdropFmt = MakeFormat(CF_HDROP);
-        Assert(com.QueryGetData(ref hdropFmt) != S_OK, "CreateTextOnly QueryGetData(CF_HDROP) rejected");
-        Assert(ReadNativeUnicodeText(com) == sample, "CreateTextOnly native CF_UNICODETEXT");
-        Assert(ReadNativeAnsiText(com) != null, "CreateTextOnly native CF_TEXT");
+        string oversizedNote = Path.Combine(root, "oversized.fbnote");
+        using (FileStream fs = new FileStream(oversizedNote, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            byte[] chunk = new byte[65536];
+            for (int i = 0; i < chunk.Length; i++)
+                chunk[i] = (byte)'n';
+            int remaining = ConfirmedDropData.MaxNoteBytes + 1;
+            while (remaining > 0)
+            {
+                int write = Math.Min(chunk.Length, remaining);
+                fs.Write(chunk, 0, write);
+                remaining -= write;
+            }
+        }
+        Stopwatch sw = Stopwatch.StartNew();
+        DataObject oversizedNoteObj = ConfirmedDropData.CreateTextOnly(oversizedNote);
+        sw.Stop();
+        Assert(sw.ElapsedMilliseconds < 500, "oversized .fbnote check stays fast (" + sw.ElapsedMilliseconds + "ms)");
+        Assert(oversizedNoteObj == null, "CreateTextOnly rejects >MaxNoteBytes .fbnote");
     }
 
     static void TestComSimulatedSuccess()
@@ -749,6 +824,7 @@ class DropTest
             TestTxtFormatsAndBoms(tempRoot);
             TestNonTxtAndFallbackCases(tempRoot);
             TestCreateTextOnly(tempRoot);
+            TestFbnoteTextOnly(tempRoot);
             TestComSimulatedSuccess();
             TestCancelAndNonConfirmation();
             TestMalformedAndOwnershipFailures();

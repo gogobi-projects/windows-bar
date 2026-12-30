@@ -18,8 +18,9 @@ To check that icons stay anchored as the panel opens, run `..\perf\reveal.ps1 -E
 
 ## Using the shelf
 
-- Drop files or folders on the bar, or hover over it and press **Ctrl+V**. Paste a screenshot or copied picture to save a PNG, or paste plain text to create a UTF-8 `.txt` file. Pictures copied as files from Explorer keep their original format. You can also right-click the shelf to paste.
-- Drag a readable .txt file of up to 1 MiB into a text editor to insert its contents, or onto a file upload control to attach it. The receiving app chooses the format. If it prefers attachments, hold Ctrl as you start dragging to offer only plain text. Larger files and unsupported encodings are still available as files with a normal drag.
+- Drop files or folders on the bar, or hover over it and press **Ctrl+V**. Paste a screenshot or copied picture to save a PNG, or paste text to save a snippet with a preview. Pictures copied as files from Explorer keep their original format. You can also right-click the shelf to paste.
+- Drag a snippet up to 32 MiB or a readable .txt file up to 1 MiB into an editor to insert plain text. Hold Shift as you start dragging a .txt file to upload it or copy it to the Desktop. Larger or unsupported .txt files drag as files by default. If an editor blocks text drops, right-click a snippet to copy its text and paste it into the editor.
+- Hover over a card and press Delete to remove it immediately from the bank. Any original file outside the bank stays untouched.
 - Scroll up over a picture thumbnail to enlarge it. Scroll down to zoom out, or move the pointer away to dismiss the preview. Scroll over filenames or the black margin to browse the bank.
 - When you drag an icon to empty Desktop space, File Bank clears the entry only after the copy finishes. The original source stays untouched. Use **Ctrl+C** to keep the entry when copying out.
 - Drop onto empty Desktop space to place the icon near the pointer. Windows grid and auto-arrange settings can affect its final position. File Bank keeps both copies when names match. For example, a second `Report.pdf` becomes `Report (2).pdf`. This behavior applies only to drags from File Bank.

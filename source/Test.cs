@@ -52,6 +52,12 @@ class Test {
     [DllImport("user32.dll")]
     static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
     sealed class BackdropForm : Form {
         protected override bool ShowWithoutActivation { get { return true; } }
     }
@@ -74,6 +80,31 @@ class Test {
         Message msg = Message.Create(f.Handle, 0x0100, (IntPtr)key, IntPtr.Zero);
         object[] args = new object[] { msg, key };
         return (bool)t.GetMethod("ProcessCmdKey", flags).Invoke(f, args);
+    }
+
+    static bool SendCmdKeyRepeat(Keys key) {
+        Message msg = Message.Create(f.Handle, 0x0100, (IntPtr)key, new IntPtr(0x40000001));
+        object[] args = new object[] { msg, key };
+        return (bool)t.GetMethod("ProcessCmdKey", flags).Invoke(f, args);
+    }
+
+    static void SendHotkeyMsg(int id) {
+        Message msg = Message.Create(f.Handle, 0x0312, (IntPtr)id, IntPtr.Zero);
+        object[] args = new object[] { msg };
+        t.GetMethod("WndProc", flags).Invoke(f, args);
+    }
+
+    static bool HotkeyRegistered(string slotField) {
+        object slot = Get(slotField);
+        return (bool)slot.GetType().GetField("Registered", BindingFlags.Instance | BindingFlags.Public).GetValue(slot);
+    }
+
+    static bool TryProbeRegisterDeleteHotkey(IntPtr probeHwnd) {
+        const uint modNoRepeat = 0x4000;
+        if (!RegisterHotKey(probeHwnd, 0x7777, modNoRepeat, (uint)Keys.Delete))
+            return false;
+        UnregisterHotKey(probeHwnd, 0x7777);
+        return true;
     }
 
     static Rectangle LiveFormBounds(Form form) {
@@ -856,34 +887,82 @@ class Test {
         Run("Expand", false);
         PumpUntil(() => !AnimEnabled(), 400);
 
-        // Ctrl-drag .txt text-only helper & OnQueryContinueDrag guard
+        // Export drag selection (.txt default plain-text, Shift file, Ctrl strict text, .fbnote never file) & OnQueryContinueDrag guard
         Type dropType = asm.GetType("ConfirmedDropData");
         MethodInfo createTextOnly = dropType.GetMethod("CreateTextOnly", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
         Check(createTextOnly != null, "ConfirmedDropData.CreateTextOnly exists");
         var txtObj = createTextOnly.Invoke(null, new object[] { picFiles[txtIdx].FullName }) as DataObject;
-        Check(txtObj != null && txtObj.GetDataPresent(DataFormats.UnicodeText) && !txtObj.GetDataPresent(DataFormats.FileDrop),
-            "CreateTextOnly provides plain text without FileDrop");
+        Check(txtObj != null && txtObj.GetDataPresent(DataFormats.UnicodeText) && txtObj.GetDataPresent(DataFormats.Text) &&
+              !txtObj.GetDataPresent(DataFormats.FileDrop) && !txtObj.GetDataPresent("System.String"),
+            "CreateTextOnly provides plain Unicode/ANSI text without FileDrop or System.String");
         var missingObj = createTextOnly.Invoke(null, new object[] { Path.Combine(picRoot, "missing.txt") }) as DataObject;
         Check(missingObj == null, "CreateTextOnly returns null when unavailable");
 
-        // Ctrl+drag on unreadable/oversized .txt must cancel explicitly without falling back to FileDrop
+        MethodInfo createExportDragData = t.GetMethod("CreateExportDragData", BindingFlags.Static | BindingFlags.NonPublic);
+        Check(createExportDragData != null, "Shelf.CreateExportDragData exists");
+
+        // Default readable .txt offers ONLY plain text (no FileDrop, no System.String)
+        object[] defaultTxtArgs = new object[] { picFiles[txtIdx], Keys.None, null, false, false };
+        var defaultTxtResult = createExportDragData.Invoke(null, defaultTxtArgs) as DataObject;
+        Check(defaultTxtResult != null && defaultTxtArgs[2] == null && (bool)defaultTxtArgs[3] && !(bool)defaultTxtArgs[4] &&
+              defaultTxtResult.GetDataPresent(DataFormats.UnicodeText) && !defaultTxtResult.GetDataPresent(DataFormats.FileDrop) &&
+              !defaultTxtResult.GetDataPresent("System.String"),
+            "Default drag on readable .txt uses text-only DataObject without FileDrop or System.String");
+
+        // Shift+drag .txt offers file (ConfirmedDropData with FileDrop)
+        object[] shiftTxtArgs = new object[] { picFiles[txtIdx], Keys.Shift, null, false, false };
+        var shiftTxtResult = createExportDragData.Invoke(null, shiftTxtArgs) as DataObject;
+        Check(shiftTxtResult != null && shiftTxtArgs[2] != null && !(bool)shiftTxtArgs[3] && !(bool)shiftTxtArgs[4] &&
+              shiftTxtResult.GetDataPresent(DataFormats.FileDrop),
+            "Shift+drag on .txt offers ConfirmedDropData file export");
+
+        // Ctrl+drag on valid .txt uses text-only DataObject
+        object[] ctrlValidArgs = new object[] { picFiles[txtIdx], Keys.Control, null, false, false };
+        var ctrlValidResult = createExportDragData.Invoke(null, ctrlValidArgs) as DataObject;
+        Check(ctrlValidResult != null && ctrlValidArgs[2] == null && (bool)ctrlValidArgs[3] && !(bool)ctrlValidArgs[4] &&
+              ctrlValidResult.GetDataPresent(DataFormats.UnicodeText) && !ctrlValidResult.GetDataPresent(DataFormats.FileDrop),
+            "Ctrl+drag on valid .txt uses text-only DataObject");
+
+        // Oversized/binary .txt: default falls back to file, Ctrl blocks without FileDrop fallback
         string oversizedTxt = Path.Combine(picSrcDir, "oversized.txt");
         File.WriteAllText(oversizedTxt, new string('A', (1024 * 1024) + 64));
-        MethodInfo createExportDragData = t.GetMethod("CreateExportDragData", BindingFlags.Static | BindingFlags.NonPublic);
-        object[] ctrlBlockedArgs = new object[] { new FileInfo(oversizedTxt), true, null, false, false };
+        object[] ctrlBlockedArgs = new object[] { new FileInfo(oversizedTxt), Keys.Control, null, false, false };
         object blockedResult = createExportDragData.Invoke(null, ctrlBlockedArgs);
         Check(blockedResult == null && ctrlBlockedArgs[2] == null && !(bool)ctrlBlockedArgs[3] && (bool)ctrlBlockedArgs[4],
             "Ctrl+drag on >1MiB .txt cancels explicitly with no FileDrop fallback");
 
-        object[] normalFallbackArgs = new object[] { new FileInfo(oversizedTxt), false, null, false, false };
+        object[] ctrlShiftBlockedArgs = new object[] { new FileInfo(oversizedTxt), Keys.Control | Keys.Shift, null, false, false };
+        object ctrlShiftBlockedResult = createExportDragData.Invoke(null, ctrlShiftBlockedArgs);
+        Check(ctrlShiftBlockedResult == null && ctrlShiftBlockedArgs[2] == null && !(bool)ctrlShiftBlockedArgs[3] && (bool)ctrlShiftBlockedArgs[4],
+            "Ctrl+Shift+drag on >1MiB .txt cancels explicitly with no FileDrop fallback");
+
+        object[] normalFallbackArgs = new object[] { new FileInfo(oversizedTxt), Keys.None, null, false, false };
         object normalResult = createExportDragData.Invoke(null, normalFallbackArgs);
         Check(normalResult is DataObject && normalFallbackArgs[2] != null && !(bool)normalFallbackArgs[3] && !(bool)normalFallbackArgs[4],
-            "Ordinary drag on >1MiB .txt still uses ConfirmedDropData file fallback");
+            "Default drag on >1MiB .txt falls back to ConfirmedDropData file export");
 
-        object[] ctrlValidArgs = new object[] { picFiles[txtIdx], true, null, false, false };
-        object ctrlValidResult = createExportDragData.Invoke(null, ctrlValidArgs);
-        Check(ctrlValidResult is DataObject && ctrlValidArgs[2] == null && (bool)ctrlValidArgs[3] && !(bool)ctrlValidArgs[4],
-            "Ctrl+drag on valid .txt uses text-only DataObject");
+        // .fbnote (including >1MiB): default, Ctrl, and Shift offer ONLY plain text and NEVER export as file
+        string largeNote = Path.Combine(picSrcDir, "large-note.fbnote");
+        File.WriteAllText(largeNote, new string('N', (1024 * 1024) + 2048), System.Text.Encoding.UTF8);
+        object[] noteDefaultArgs = new object[] { new FileInfo(largeNote), Keys.None, null, false, false };
+        var noteDefaultResult = createExportDragData.Invoke(null, noteDefaultArgs) as DataObject;
+        Check(noteDefaultResult != null && noteDefaultArgs[2] == null && (bool)noteDefaultArgs[3] && !(bool)noteDefaultArgs[4] &&
+              noteDefaultResult.GetDataPresent(DataFormats.UnicodeText) && !noteDefaultResult.GetDataPresent(DataFormats.FileDrop) &&
+              !noteDefaultResult.GetDataPresent("System.String"),
+            "Default drag on >1MiB .fbnote offers text-only DataObject without FileDrop");
+
+        object[] noteShiftArgs = new object[] { new FileInfo(largeNote), Keys.Shift, null, false, false };
+        var noteShiftResult = createExportDragData.Invoke(null, noteShiftArgs) as DataObject;
+        Check(noteShiftResult != null && noteShiftArgs[2] == null && (bool)noteShiftArgs[3] && !(bool)noteShiftArgs[4] &&
+              !noteShiftResult.GetDataPresent(DataFormats.FileDrop),
+            "Shift+drag on .fbnote never exports as file");
+
+        string badNote = Path.Combine(picSrcDir, "bad-note.fbnote");
+        File.WriteAllBytes(badNote, new byte[] { 0xC3, 0x28, 0x80, 0xFF });
+        object[] badNoteArgs = new object[] { new FileInfo(badNote), Keys.Shift, null, false, false };
+        object badNoteResult = createExportDragData.Invoke(null, badNoteArgs);
+        Check(badNoteResult == null && badNoteArgs[2] == null && !(bool)badNoteArgs[3] && (bool)badNoteArgs[4],
+            "Unreadable/invalid .fbnote blocks drag instead of exporting as file");
 
         int countBeforeGuard = ((FileSystemInfo[])Get("files")).Length;
         Set("mode", Enum.Parse(t.GetNestedType("Mode", BindingFlags.NonPublic), "Export"));
@@ -898,5 +977,248 @@ class Test {
         Set("mode", Enum.Parse(t.GetNestedType("Mode", BindingFlags.NonPublic), "Idle"));
 
         f.Close();
+
+        // Delete key on hover of actual visible card (unactivated hotkey + focused ProcessCmdKey, safety & cleanup)
+        string delRoot = Path.GetFullPath(@"work\del" + Guid.NewGuid().ToString("N"));
+        string delOrigDir = Directory.CreateDirectory(Path.Combine(delRoot, "orig")).FullName;
+        string origA = Path.Combine(delOrigDir, "alpha.txt");
+        string origB = Path.Combine(delOrigDir, "bravo.txt");
+        string origC = Path.Combine(delOrigDir, "charlie.txt");
+        string origD = Path.Combine(delOrigDir, "delta.txt");
+        File.WriteAllText(origA, "Original A");
+        File.WriteAllText(origB, "Original B");
+        File.WriteAllText(origC, "Original C");
+        File.WriteAllText(origD, "Original D");
+
+        Open(delRoot);
+        try {
+            Run("MoveTo", new Point(a.Right - 1, a.Top + a.Height / 2));
+            var delDrop = new DragEventArgs(
+                new DataObject(DataFormats.FileDrop, new[] { origA, origB, origC, origD }),
+                0, 0, 0, DragDropEffects.Copy, DragDropEffects.None);
+            Run("OnDragEnter", delDrop);
+            Run("OnDragDrop", delDrop);
+            PumpUntil(() => ((FileSystemInfo[])Get("files")).Length == 4, 3000);
+            Run("Expand", true);
+            PumpUntil(() => !AnimEnabled(), 500);
+            FileSystemInfo[] delFiles = (FileSystemInfo[])Get("files");
+            Check(delFiles.Length == 4 && Prop("CardCount") == 3, "Delete test imported 4 items");
+
+            const int deleteHotkeyId = 0x4643;
+            const int wmActivateApp = 0x001C;
+            Point virtualCursor = Point.Empty;
+            Set("cursorPositionProvider", (Func<Point>)(() => virtualCursor));
+
+            using (var probeWin = new Form()) {
+                probeWin.FormBorderStyle = FormBorderStyle.None;
+                probeWin.ShowInTaskbar = false;
+                probeWin.StartPosition = FormStartPosition.Manual;
+                probeWin.Bounds = new Rectangle(-10000, -10000, 10, 10);
+                probeWin.Show();
+                Application.DoEvents();
+                bool canOwnOsDeleteHotkey = TryProbeRegisterDeleteHotkey(probeWin.Handle);
+
+                // Hover card slot 1 without activation
+                Rectangle card1 = (Rectangle)Run("CardRect", 1);
+                Point card1Client = new Point(card1.X + card1.Width / 2, card1.Y + card1.Height / 2);
+                lb = LiveBounds();
+                virtualCursor = new Point(lb.X + card1Client.X, lb.Y + card1Client.Y);
+                Run("OnMouseEnter", EventArgs.Empty);
+                Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, card1Client.X, card1Client.Y, 0));
+                Check(!f.ContainsFocus && (int)Get("hover") == 1, "Unactivated card 1 hovered");
+                if (canOwnOsDeleteHotkey) {
+                    Check(HotkeyRegistered("deleteHotkey") && HotkeyRegistered("pasteHotkey"),
+                        "Delete and Paste hotkeys registered on hovered visible card without activation");
+                    Check(!TryProbeRegisterDeleteHotkey(probeWin.Handle),
+                        "OS Delete hotkey actively held by unactivated shelf while hovering visible card");
+                }
+
+                // Trigger unactivated WM_HOTKEY Delete: removes only hovered bank item, never original, no dialog
+                string removedBankPath = delFiles[1].FullName;
+                string keptBankPath0 = delFiles[0].FullName;
+                string keptBankPath2 = delFiles[2].FullName;
+                string keptBankPath3 = delFiles[3].FullName;
+                SendHotkeyMsg(deleteHotkeyId);
+                FileSystemInfo[] afterDel1 = (FileSystemInfo[])Get("files");
+                Check(afterDel1.Length == 3 && !File.Exists(removedBankPath),
+                    "Unactivated Delete removes hovered bank item immediately without dialog");
+                Check(File.Exists(keptBankPath0) && File.Exists(keptBankPath2) && File.Exists(keptBankPath3),
+                    "Unactivated Delete leaves other bank items intact");
+                Check(File.Exists(origA) && File.Exists(origB) && File.Exists(origC) && File.Exists(origD) &&
+                      File.ReadAllText(origB) == "Original B",
+                    "Delete never removes or alters original source file");
+                Check((int)Get("hover") == -1 && !HotkeyRegistered("deleteHotkey"),
+                    "Hover clears and Delete hotkey unregisters immediately after deletion");
+                if (canOwnOsDeleteHotkey) {
+                    Check(TryProbeRegisterDeleteHotkey(probeWin.Handle),
+                        "OS Delete hotkey released immediately after card deletion");
+                }
+
+                // Stationary cursor at same slot does not delete next card via WM_HOTKEY or repeat ProcessCmdKey
+                SendHotkeyMsg(deleteHotkeyId);
+                Check(!SendCmdKeyRepeat(Keys.Delete) || ((FileSystemInfo[])Get("files")).Length == 3,
+                    "Stationary Delete and key repeat do not delete next card");
+                Check(((FileSystemInfo[])Get("files")).Length == 3,
+                    "Next card that slid into slot is not deleted without re-hovering");
+
+                // Moving pointer onto next card re-arms hover and allows Delete via ProcessCmdKey (not selected)
+                Rectangle card1Next = (Rectangle)Run("CardRect", 1);
+                Point card1NextClient = new Point(card1Next.X + card1Next.Width / 2, card1Next.Y + card1Next.Height / 2);
+                virtualCursor = new Point(LiveBounds().X + card1NextClient.X, LiveBounds().Y + card1NextClient.Y);
+                Set("selected", 0);
+                Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, card1NextClient.X, card1NextClient.Y, 0));
+                Check((int)Get("hover") == 1 && (int)Get("selected") == 0, "Re-hovering next card updates hover independently of selected");
+                Check(SendCmdKeyRepeat(Keys.Delete) && ((FileSystemInfo[])Get("files")).Length == 3,
+                    "Key-repeat Delete message does not delete hovered card");
+                string secondRemovedPath = ((FileSystemInfo[])Get("files"))[1].FullName;
+                Check(SendCmdKey(Keys.Delete) && ((FileSystemInfo[])Get("files")).Length == 2 && !File.Exists(secondRemovedPath),
+                    "Fresh ProcessCmdKey Delete removes hovered card (not selected) without dialog");
+                Check(File.Exists(((FileSystemInfo[])Get("files"))[0].FullName),
+                    "Selected non-hovered card remains intact");
+
+                // Outside cards (rail, margin, outside shelf) and covered window never register or delete
+                lb = LiveBounds();
+                Point railPt = new Point(lb.Width - 6, lb.Height / 2);
+                virtualCursor = new Point(lb.X + railPt.X, lb.Y + railPt.Y);
+                Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, railPt.X, railPt.Y, 0));
+                Check((int)Get("hover") == -1 && !HotkeyRegistered("deleteHotkey"),
+                    "Rail hover does not register Delete hotkey");
+                if (canOwnOsDeleteHotkey) Check(HotkeyRegistered("pasteHotkey"), "Rail hover still permits Paste hotkey");
+                SendHotkeyMsg(deleteHotkeyId);
+                Check(!SendCmdKey(Keys.Delete) && ((FileSystemInfo[])Get("files")).Length == 2,
+                    "Delete on rail does not remove items or interfere");
+
+                Point marginPt = new Point(4, 4);
+                virtualCursor = new Point(lb.X + marginPt.X, lb.Y + marginPt.Y);
+                Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, marginPt.X, marginPt.Y, 0));
+                Check((int)Get("hover") == -1 && !HotkeyRegistered("deleteHotkey"),
+                    "Margin hover outside cards does not register Delete hotkey");
+                SendHotkeyMsg(deleteHotkeyId);
+                Check(!SendCmdKey(Keys.Delete) && ((FileSystemInfo[])Get("files")).Length == 2,
+                    "Delete on margin does not remove items or interfere");
+
+                // Hover card 0 again, then test occlusion by another window
+                Rectangle delCard0 = (Rectangle)Run("CardRect", 0);
+                Point delCard0Client = new Point(delCard0.X + delCard0.Width / 2, delCard0.Y + delCard0.Height / 2);
+                virtualCursor = new Point(lb.X + delCard0Client.X, lb.Y + delCard0Client.Y);
+                Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, delCard0Client.X, delCard0Client.Y, 0));
+                Check((int)Get("hover") == 0, "Hover card 0 restored");
+
+                using (var cover = new BackdropForm()) {
+                    cover.FormBorderStyle = FormBorderStyle.None;
+                    cover.ShowInTaskbar = false;
+                    cover.StartPosition = FormStartPosition.Manual;
+                    cover.Bounds = new Rectangle(virtualCursor.X - 40, virtualCursor.Y - 40, 80, 80);
+                    cover.TopMost = true;
+                    cover.Show();
+                    SetWindowPos(cover.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    SetWindowPos(f.Handle, cover.Handle, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    Application.DoEvents();
+                    Run("SyncHotkeys");
+                    Check(!HotkeyRegistered("deleteHotkey"),
+                        "Occluded card under another window unregisters Delete hotkey");
+                    SendHotkeyMsg(deleteHotkeyId);
+                    Check(((FileSystemInfo[])Get("files")).Length == 2,
+                        "WM_HOTKEY does not delete when card is covered by another window");
+                    cover.Close();
+                }
+                SetWindowPos(f.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                Application.DoEvents();
+
+                // Re-sync over uncovered card 0
+                Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, delCard0Client.X, delCard0Client.Y, 0));
+                if (canOwnOsDeleteHotkey) Check(HotkeyRegistered("deleteHotkey"), "Uncovered card 0 re-registers Delete hotkey");
+
+                // Drag / Export / Dropping / Menu / In-flight guards
+                Type modeType = t.GetNestedType("Mode", BindingFlags.NonPublic);
+                Set("mode", Enum.Parse(modeType, "Export"));
+                Run("SyncHotkeys");
+                Check(!HotkeyRegistered("deleteHotkey") && !SendCmdKey(Keys.Delete) && ((FileSystemInfo[])Get("files")).Length == 2,
+                    "No Delete interference during drag export mode");
+                Set("mode", Enum.Parse(modeType, "Idle"));
+
+                Set("dropping", true);
+                Run("SyncHotkeys");
+                Check(!HotkeyRegistered("deleteHotkey") && !SendCmdKey(Keys.Delete) && ((FileSystemInfo[])Get("files")).Length == 2,
+                    "No Delete interference during file drop over shelf");
+                Set("dropping", false);
+
+                var inFlightSet = (HashSet<string>)Get("inFlight");
+                string inFlightPath = ((FileSystemInfo[])Get("files"))[0].FullName;
+                inFlightSet.Add(inFlightPath);
+                Run("SyncHotkeys");
+                Check(!HotkeyRegistered("deleteHotkey") && !SendCmdKey(Keys.Delete) && ((FileSystemInfo[])Get("files")).Length == 2,
+                    "No Delete interference for in-flight card");
+                inFlightSet.Remove(inFlightPath);
+
+                // Context menu open unregisters hotkeys and blocks Delete; context Remove item preserved
+                Run("MenuAt", delCard0Client, 0);
+                Application.DoEvents();
+                var ctxMenu = (ContextMenuStrip)Get("menu");
+                bool hasContextRemove = false;
+                foreach (ToolStripItem mi in ctxMenu.Items) {
+                    if (mi.Text == "Remove from bank") {
+                        hasContextRemove = mi.Enabled;
+                        break;
+                    }
+                }
+                Check(ctxMenu.Visible && hasContextRemove, "Context menu Remove from bank preserved");
+                Check(!HotkeyRegistered("deleteHotkey") && !HotkeyRegistered("pasteHotkey"),
+                    "Open context menu releases Delete and Paste hotkeys");
+                SendHotkeyMsg(deleteHotkeyId);
+                Check(!SendCmdKey(Keys.Delete) && ((FileSystemInfo[])Get("files")).Length == 2,
+                    "Delete blocked while context menu is open");
+                ctxMenu.Close();
+                Application.DoEvents();
+
+                // Re-hover card 0, verify animation guard and release on OnMouseLeave / WM_ACTIVATEAPP / Collapse / Close
+                Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, delCard0Client.X, delCard0Client.Y, 0));
+                if (canOwnOsDeleteHotkey) Check(HotkeyRegistered("deleteHotkey"), "Delete hotkey re-registered after menu closed");
+
+                Run("OnMouseLeave", EventArgs.Empty);
+                Check((int)Get("hover") == -1 && !HotkeyRegistered("deleteHotkey") && !HotkeyRegistered("pasteHotkey"),
+                    "Mouse leave clears hover and releases hotkey registrations");
+                if (canOwnOsDeleteHotkey) {
+                    Check(TryProbeRegisterDeleteHotkey(probeWin.Handle),
+                        "OS Delete hotkey freed on mouse leave");
+                }
+
+                // Re-enter and check WM_ACTIVATEAPP(0) deactivation release
+                Run("OnMouseEnter", EventArgs.Empty);
+                Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, delCard0Client.X, delCard0Client.Y, 0));
+                if (canOwnOsDeleteHotkey) Check(HotkeyRegistered("deleteHotkey"), "Delete hotkey active before app deactivation");
+                Message deactivateMsg = Message.Create(f.Handle, wmActivateApp, IntPtr.Zero, IntPtr.Zero);
+                t.GetMethod("WndProc", flags).Invoke(f, new object[] { deactivateMsg });
+                Check(!HotkeyRegistered("deleteHotkey") && !HotkeyRegistered("pasteHotkey"),
+                    "App deactivation releases hotkey registrations");
+
+                // Re-activate via pointer move (WM_MOUSEMOVE), then collapse and verify mid-animation blocks Delete and releases registration
+                Message moveMsg = Message.Create(f.Handle, 0x0200, IntPtr.Zero, MakeLParam(delCard0Client.X, delCard0Client.Y));
+                t.GetMethod("WndProc", flags).Invoke(f, new object[] { moveMsg });
+                if (canOwnOsDeleteHotkey) Check(HotkeyRegistered("deleteHotkey"), "Delete hotkey restored on pointer activity");
+                Run("Expand", false);
+                Check(AnimEnabled() && !HotkeyRegistered("deleteHotkey") && !SendCmdKey(Keys.Delete),
+                    "Collapse releases registrations and mid-animation blocks Delete");
+                PumpUntil(() => !AnimEnabled(), 400);
+                Check(((FileSystemInfo[])Get("files")).Length == 2, "Collapse animation preserved remaining items");
+
+                // Re-expand and close form while Delete hotkey is registered: verifies Dispose/Close releases OS registration
+                Run("Expand", true);
+                PumpUntil(() => !AnimEnabled(), 500);
+                Rectangle card0Final = (Rectangle)Run("CardRect", 0);
+                Point card0FinalClient = new Point(card0Final.X + card0Final.Width / 2, card0Final.Y + card0Final.Height / 2);
+                virtualCursor = new Point(LiveBounds().X + card0FinalClient.X, LiveBounds().Y + card0FinalClient.Y);
+                Run("OnMouseEnter", EventArgs.Empty);
+                Run("OnMouseMove", new MouseEventArgs(MouseButtons.None, 0, card0FinalClient.X, card0FinalClient.Y, 0));
+                if (canOwnOsDeleteHotkey) Check(HotkeyRegistered("deleteHotkey"), "Delete hotkey armed before form close");
+                f.Close();
+                if (canOwnOsDeleteHotkey) {
+                    Check(TryProbeRegisterDeleteHotkey(probeWin.Handle),
+                        "Form close releases OS Delete hotkey registration");
+                }
+            }
+        } finally {
+            if (f != null && !f.IsDisposed) f.Close();
+        }
     }
 }

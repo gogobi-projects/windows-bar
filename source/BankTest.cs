@@ -364,22 +364,64 @@ class Test
         var pastedCol = bank.AddPaste(new SimulatedDataObject().Set("FileDrop", dropCol));
         Assert(pastedCol.Length == 1 && pastedCol[0].Name == "col.bin", "StringCollection FileDrop supported");
 
-        // 2. Plain text including Unicode & multiline -> standalone UTF-8 .txt with readable timestamped name
-        string unicodeMultiline = "First line \u00E9\u00E0\u00FC\r\nSecond line \u4E16\u754C \u041F\u0440\u0438\u0432\u0435\u0442\nThird line \uD83D\uDE80";
+        // 2. Plain text including Unicode, multiline & exact whitespace -> private UTF-8 .fbnote
+        string unicodeMultiline = "  First line \u00E9\u00E0\u00FC\t \r\n\r\n  Second line \u4E16\u754C \u041F\u0440\u0438\u0432\u0435\u0442\nThird line \uD83D\uDE80  ";
         var textObj = new SimulatedDataObject().Set("UnicodeText", unicodeMultiline);
         var pastedText = bank.AddPaste(textObj);
         Assert(pastedText.Length == 1 && pastedText[0] is FileInfo, "UnicodeText creates single file");
-        FileInfo txtFile = (FileInfo)pastedText[0];
-        Assert(string.Equals(txtFile.Extension, ".txt", StringComparison.OrdinalIgnoreCase), "text item has .txt extension");
-        Assert(txtFile.Name.StartsWith("Text ", StringComparison.Ordinal) && txtFile.Name.Length >= 28, "text item has readable timestamped name: " + txtFile.Name);
-        Assert(File.ReadAllText(txtFile.FullName, Encoding.UTF8) == unicodeMultiline, "UTF-8 multiline Unicode content preserved");
-        byte[] rawBytes = File.ReadAllBytes(txtFile.FullName);
-        Assert(Encoding.UTF8.GetString(rawBytes) == unicodeMultiline, "standalone UTF-8 bytes match");
+        FileInfo noteFile = (FileInfo)pastedText[0];
+        Assert(string.Equals(noteFile.Extension, Bank.NoteExtension, StringComparison.OrdinalIgnoreCase) && Bank.IsNoteFile(noteFile),
+            "text item has .fbnote extension");
+        Assert(noteFile.Name.StartsWith("Note ", StringComparison.Ordinal) && noteFile.Name.Length >= 28,
+            "note item has readable timestamped internal name: " + noteFile.Name);
+        byte[] rawBytes = File.ReadAllBytes(noteFile.FullName);
+        Assert(!(rawBytes.Length >= 3 && rawBytes[0] == 0xEF && rawBytes[1] == 0xBB && rawBytes[2] == 0xBF),
+            "note payload is raw UTF-8 without BOM");
+        Assert(new UTF8Encoding(false, true).GetString(rawBytes) == unicodeMultiline,
+            "standalone UTF-8 bytes preserve exact whitespace");
+        string readBackNote;
+        Assert(Bank.TryReadNoteText(noteFile.FullName, out readBackNote) && readBackNote == unicodeMultiline,
+            "TryReadNoteText preserves exact raw text and whitespace");
+
+        // Whitespace-only and leading U+FEFF notes preserve exact characters
+        string whitespaceOnly = "  \t \r\n\t  ";
+        var wsItem = bank.AddText(whitespaceOnly);
+        string wsReadBack;
+        Assert(Bank.IsNoteFile(wsItem) && Bank.TryReadNoteText(wsItem.FullName, out wsReadBack) && wsReadBack == whitespaceOnly,
+            "whitespace-only note preserved verbatim");
+
+        string leadingBomChar = "\uFEFFliteral-bom-char";
+        var bomItem = bank.AddText(leadingBomChar);
+        string bomReadBack;
+        Assert(Bank.TryReadNoteText(bomItem.FullName, out bomReadBack) && bomReadBack == leadingBomChar,
+            "leading U+FEFF preserved verbatim");
+
+        // Bounded prefix read preserves surrogate boundaries and reports truncation
+        string prefixText;
+        bool prefixTruncated;
+        string surrogateBoundary = "ABCD\uD83D\uDE80EFGH";
+        var surItem = bank.AddText(surrogateBoundary);
+        Assert(Bank.TryReadNoteTextPrefix(surItem.FullName, 5, out prefixText, out prefixTruncated) &&
+            prefixTruncated && prefixText == "ABCD",
+            "bounded prefix trims split surrogate cleanly");
+        Assert(Bank.TryReadNoteTextPrefix(surItem.FullName, 100, out prefixText, out prefixTruncated) &&
+            !prefixTruncated && prefixText == surrogateBoundary,
+            "bounded prefix reports untruncated full text");
+
+        // Regular .txt files added via Add / FileDrop remain regular .txt files
+        string regularTxtSrc = Path.Combine(test, "regular.txt");
+        File.WriteAllText(regularTxtSrc, "regular file text", new UTF8Encoding(false));
+        var regularTxt = bank.Add(regularTxtSrc);
+        Assert(string.Equals(regularTxt.Extension, ".txt", StringComparison.OrdinalIgnoreCase) && !Bank.IsNoteFile(regularTxt),
+            "regular .txt file preserved as .txt");
 
         // Fallback to DataFormats.Text when UnicodeText absent
         var ansiTextObj = new SimulatedDataObject().Set("Text", "plain ansi line");
         var pastedAnsi = bank.AddPaste(ansiTextObj);
-        Assert(pastedAnsi.Length == 1 && File.ReadAllText(pastedAnsi[0].FullName, Encoding.UTF8) == "plain ansi line", "Text format fallback works");
+        string ansiReadBack;
+        Assert(pastedAnsi.Length == 1 && Bank.IsNoteFile(pastedAnsi[0]) &&
+            Bank.TryReadNoteText(pastedAnsi[0].FullName, out ansiReadBack) && ansiReadBack == "plain ansi line",
+            "Text format fallback creates .fbnote");
 
         // 3. Unique timestamped names on rapid sequential + concurrent pastes
         var seqNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -398,17 +440,19 @@ class Test
 
         // Reload durability of pasted text items
         var reloaded = new Bank(root).Load();
-        Assert(reloaded.Any(x => x.Name == txtFile.Name && File.ReadAllText(x.FullName, Encoding.UTF8) == unicodeMultiline),
-            "pasted text item persists across reload");
+        string reloadedNoteText;
+        Assert(reloaded.Any(x => x.Name == noteFile.Name && Bank.IsNoteFile(x) &&
+            Bank.TryReadNoteText(x.FullName, out reloadedNoteText) && reloadedNoteText == unicodeMultiline),
+            "pasted note persists across reload");
 
         // Export + archive/restore compatibility for pasted text item
         string desktop = Directory.CreateDirectory(Path.Combine(test, "desktop")).FullName;
-        string exportedTxt = Export.CopyUniqueAtomic(txtFile, desktop);
-        Assert(File.ReadAllText(exportedTxt, Encoding.UTF8) == unicodeMultiline, "exported pasted text preserves UTF-8 content");
-        var archivedTxt = bank.Archive(txtFile);
-        Assert(!bank.Load().Any(x => x.FullName == txtFile.FullName), "archived pasted text hidden from Load");
-        var restoredTxt = bank.Restore(archivedTxt);
-        Assert(bank.Load().Any(x => x.FullName == restoredTxt.FullName), "restored pasted text back in bank");
+        string exportedNote = Export.CopyUniqueAtomic(noteFile, desktop);
+        Assert(File.ReadAllText(exportedNote, new UTF8Encoding(false, true)) == unicodeMultiline, "exported note preserves UTF-8 content");
+        var archivedNote = bank.Archive(noteFile);
+        Assert(!bank.Load().Any(x => x.FullName == noteFile.FullName), "archived note hidden from Load");
+        var restoredNote = bank.Restore(archivedNote);
+        Assert(bank.Load().Any(x => x.FullName == restoredNote.FullName), "restored note back in bank");
 
         // 4. Empty or unsupported clipboard formats are no-ops
         Assert(bank.AddPaste(null).Length == 0, "null data object is no-op");
@@ -641,8 +685,9 @@ class Test
             .Set("Bitmap", new object())
             .Set("DeviceIndependentBitmap", new byte[] { 9, 8, 7, 6 })
             .Set("UnicodeText", "recovered-text"));
-        Assert(invalidAllToText.Length == 1 && string.Equals(invalidAllToText[0].Extension, ".txt", StringComparison.OrdinalIgnoreCase) &&
-            File.ReadAllText(invalidAllToText[0].FullName, Encoding.UTF8) == "recovered-text",
+        Assert(invalidAllToText.Length == 1 && string.Equals(invalidAllToText[0].Extension, Bank.NoteExtension, StringComparison.OrdinalIgnoreCase) &&
+            Bank.IsNoteFile(invalidAllToText[0]) &&
+            File.ReadAllText(invalidAllToText[0].FullName, new UTF8Encoding(false, true)) == "recovered-text",
             "invalid/oversized images fall back cleanly to UnicodeText");
 
         Assert(bank.AddPaste(new SimulatedDataObject().Set("PNG", ihdrBombPng)).Length == 0,

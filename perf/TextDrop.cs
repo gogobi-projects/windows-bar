@@ -16,6 +16,8 @@ class TextDrop
     const uint MK_CONTROL = 8u;
     const uint DROPEFFECT_NONE = 0u;
     const uint DROPEFFECT_COPY = 1u;
+    const short CF_TEXT = 1;
+    const short CF_UNICODETEXT = 13;
     const short CF_HDROP = 15;
     const int S_OK = 0;
 
@@ -49,6 +51,9 @@ class TextDrop
     [DllImport("user32.dll")]
     static extern bool ClientToScreen(IntPtr hWnd, ref Point lpPoint);
 
+    [DllImport("user32.dll")]
+    static extern uint GetClipboardSequenceNumber();
+
     sealed class DropTargetHost : IDisposable
     {
         public readonly Form Form;
@@ -67,6 +72,7 @@ class TextDrop
 
             Editor = new RichTextBox();
             Editor.EnableAutoDragDrop = true;
+            Editor.MaxLength = int.MaxValue;
             Editor.Location = new Point(8, 8);
             Editor.Size = new Size(190, 200);
 
@@ -116,10 +122,31 @@ class TextDrop
         }
     }
 
+    sealed class ExportSelectionResult
+    {
+        public DataObject DragData;
+        public object ConfirmedData;
+        public bool TextOnly;
+        public bool Blocked;
+    }
+
     static string NormalizeNewlines(string value)
     {
         if (value == null) return string.Empty;
         return value.Replace("\r\n", "\n").Replace("\r", "\n");
+    }
+
+    static ExportSelectionResult InvokeCreateExportDragData(MethodInfo createMethod, FileSystemInfo item, Keys modifiers)
+    {
+        object[] args = new object[] { item, modifiers, null, false, false };
+        DataObject dragData = createMethod.Invoke(null, args) as DataObject;
+        return new ExportSelectionResult
+        {
+            DragData = dragData,
+            ConfirmedData = args[2],
+            TextOnly = (bool)args[3],
+            Blocked = (bool)args[4]
+        };
     }
 
     static uint InvokeNativeDrop(Control target, ComIDataObject comData, uint keyState, uint allowedEffect)
@@ -179,6 +206,18 @@ class TextDrop
         }
     }
 
+    static List<short> ReadComFormatIds(ComIDataObject comData)
+    {
+        List<short> ids = new List<short>();
+        IEnumFORMATETC enumerator = comData.EnumFormatEtc(DATADIR.DATADIR_GET);
+        if (enumerator == null) return ids;
+        FORMATETC[] items = new FORMATETC[1];
+        int[] fetched = new int[1];
+        while (enumerator.Next(1, items, fetched) == S_OK && fetched[0] == 1)
+            ids.Add(items[0].cfFormat);
+        return ids;
+    }
+
     static bool HasComCfHdrop(ComIDataObject comData)
     {
         FORMATETC fmt = new FORMATETC();
@@ -189,16 +228,7 @@ class TextDrop
         if (comData.QueryGetData(ref fmt) == S_OK)
             return true;
 
-        IEnumFORMATETC enumerator = comData.EnumFormatEtc(DATADIR.DATADIR_GET);
-        if (enumerator == null) return false;
-        FORMATETC[] items = new FORMATETC[1];
-        int[] fetched = new int[1];
-        while (enumerator.Next(1, items, fetched) == S_OK && fetched[0] == 1)
-        {
-            if (items[0].cfFormat == CF_HDROP)
-                return true;
-        }
-        return false;
+        return ReadComFormatIds(comData).Contains(CF_HDROP);
     }
 
     static bool HasManagedFileDrop(WfIDataObject wfData)
@@ -213,6 +243,36 @@ class TextDrop
                 return true;
         }
         return false;
+    }
+
+    static void AssertStrictPlainTextFormats(DataObject dragData, string prefix, List<string> failures)
+    {
+        WfIDataObject wfData = dragData;
+        ComIDataObject comData = dragData;
+
+        string[] managedFalse = wfData.GetFormats(false);
+        string[] managedTrue = wfData.GetFormats(true);
+        List<short> comIds = ReadComFormatIds(comData);
+        bool hasFileDrop = HasManagedFileDrop(wfData) || HasComCfHdrop(comData);
+        bool hasSystemString = wfData.GetDataPresent("System.String") || wfData.GetDataPresent("System.String", false);
+
+        Console.WriteLine("{0}_formats={1}", prefix, managedTrue == null ? string.Empty : string.Join(",", managedTrue));
+        Console.WriteLine("{0}_com_formats={1}", prefix, string.Join(",", comIds));
+        Console.WriteLine("{0}_has_filedrop={1}", prefix, hasFileDrop.ToString().ToLowerInvariant());
+        Console.WriteLine("{0}_has_system_string={1}", prefix, hasSystemString.ToString().ToLowerInvariant());
+
+        if (hasFileDrop)
+            failures.Add(prefix + " must not expose FileDrop or CF_HDROP");
+        if (hasSystemString)
+            failures.Add(prefix + " must not expose System.String serialized object");
+        if (managedFalse == null || managedFalse.Length != 2 ||
+            managedFalse[0] != DataFormats.UnicodeText || managedFalse[1] != DataFormats.Text)
+            failures.Add(prefix + " GetFormats(false) must be strictly [UnicodeText, Text]");
+        if (managedTrue == null || managedTrue.Length != 2 ||
+            managedTrue[0] != DataFormats.UnicodeText || managedTrue[1] != DataFormats.Text)
+            failures.Add(prefix + " GetFormats(true) must be strictly [UnicodeText, Text]");
+        if (comIds.Count != 2 || comIds[0] != CF_UNICODETEXT || comIds[1] != CF_TEXT)
+            failures.Add(prefix + " COM formats must be strictly [CF_UNICODETEXT(13), CF_TEXT(1)]");
     }
 
     static bool CheckEditorTextDrop(DropTargetHost host, ComIDataObject comData, string normalizedExpected, string prefix, List<string> failures)
@@ -275,6 +335,58 @@ class TextDrop
         return true;
     }
 
+    static void VerifyTextOnlyCase(
+        DropTargetHost host,
+        MethodInfo createExportDragData,
+        FileInfo file,
+        Keys modifiers,
+        string normalizedExpected,
+        string prefix,
+        List<string> failures)
+    {
+        ExportSelectionResult sel = InvokeCreateExportDragData(createExportDragData, file, modifiers);
+        Console.WriteLine("{0}_text_only={1}", prefix, sel.TextOnly.ToString().ToLowerInvariant());
+        Console.WriteLine("{0}_blocked={1}", prefix, sel.Blocked.ToString().ToLowerInvariant());
+        Console.WriteLine("{0}_has_confirmed={1}", prefix, (sel.ConfirmedData != null).ToString().ToLowerInvariant());
+
+        if (sel.DragData == null || !sel.TextOnly || sel.Blocked || sel.ConfirmedData != null)
+        {
+            failures.Add(prefix + " CreateExportDragData did not select text-only export");
+            return;
+        }
+
+        AssertStrictPlainTextFormats(sel.DragData, prefix, failures);
+        CheckEditorTextDrop(host, sel.DragData, normalizedExpected, prefix, failures);
+        CheckUploadDrop(host, sel.DragData, file.FullName, false, prefix, failures);
+    }
+
+    static void VerifyFileCase(
+        DropTargetHost host,
+        MethodInfo createExportDragData,
+        FileInfo file,
+        Keys modifiers,
+        string prefix,
+        List<string> failures)
+    {
+        ExportSelectionResult sel = InvokeCreateExportDragData(createExportDragData, file, modifiers);
+        Console.WriteLine("{0}_text_only={1}", prefix, sel.TextOnly.ToString().ToLowerInvariant());
+        Console.WriteLine("{0}_blocked={1}", prefix, sel.Blocked.ToString().ToLowerInvariant());
+        Console.WriteLine("{0}_has_confirmed={1}", prefix, (sel.ConfirmedData != null).ToString().ToLowerInvariant());
+
+        if (sel.DragData == null || sel.TextOnly || sel.Blocked || sel.ConfirmedData == null)
+        {
+            failures.Add(prefix + " CreateExportDragData did not select file export");
+            return;
+        }
+
+        bool hasFileDrop = HasManagedFileDrop(sel.DragData) && HasComCfHdrop(sel.DragData);
+        Console.WriteLine("{0}_has_filedrop={1}", prefix, hasFileDrop.ToString().ToLowerInvariant());
+        if (!hasFileDrop)
+            failures.Add(prefix + " file export missing FileDrop or CF_HDROP");
+
+        CheckUploadDrop(host, sel.DragData, file.FullName, true, prefix, failures);
+    }
+
     [STAThread]
     static int Main(string[] args)
     {
@@ -287,78 +399,75 @@ class TextDrop
         string exePath = Path.GetFullPath(args[0]);
         SetProcessDPIAware();
         Application.EnableVisualStyles();
+        uint clipSeqBefore = GetClipboardSequenceNumber();
 
         string tempRoot = Path.Combine(Path.GetTempPath(), "fb_textdrop_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempRoot);
         string txtPath = Path.Combine(tempRoot, "sample unicode.txt");
+        string notePath = Path.Combine(tempRoot, "sample note.fbnote");
+        string largeNotePath = Path.Combine(tempRoot, "large note.fbnote");
+        string oversizedTxtPath = Path.Combine(tempRoot, "oversized.txt");
+        string badNotePath = Path.Combine(tempRoot, "corrupt.fbnote");
+
         string expectedRaw = "Line 1: caf\u00E9 na\u00EFve \u2014 \u010D\u0107\u017E\u0161\u0111\r\nLine 2: \u65E5\u672C\u8A9E\u30C6\u30B9\u30C8 \u03B1\u03B2\u03B3\r\nLine 3: end";
         string normalizedExpected = NormalizeNewlines(expectedRaw);
         File.WriteAllText(txtPath, expectedRaw, new UTF8Encoding(false));
+        File.WriteAllText(notePath, expectedRaw, new UTF8Encoding(false));
+
+        int largeTargetBytes = (1024 * 1024) + (128 * 1024);
+        StringBuilder largeSb = new StringBuilder(largeTargetBytes + 64);
+        string largeChunk = "Note line \u00E9 \u65E5\u672C\u8A9E\r\n";
+        while (Encoding.UTF8.GetByteCount(largeSb.ToString()) <= largeTargetBytes)
+            largeSb.Append(largeChunk);
+        largeSb.Append("Line end");
+        string largeNoteRaw = largeSb.ToString();
+        string normalizedLargeNote = NormalizeNewlines(largeNoteRaw);
+        File.WriteAllText(largeNotePath, largeNoteRaw, new UTF8Encoding(false));
+
+        File.WriteAllText(oversizedTxtPath, new string('A', (1024 * 1024) + 64), new UTF8Encoding(false));
+        File.WriteAllBytes(badNotePath, new byte[] { 0xC3, 0x28, 0x80, 0xFF });
 
         List<string> failures = new List<string>();
         try
         {
             Assembly asm = Assembly.LoadFrom(exePath);
-            Type dropDataType = asm.GetType("ConfirmedDropData");
-            if (dropDataType == null)
+            Type shelfType = asm.GetType("Shelf");
+            if (shelfType == null)
             {
-                Console.Error.WriteLine("ConfirmedDropData type not found in " + exePath);
+                Console.Error.WriteLine("Shelf type not found in " + exePath);
                 return 1;
             }
 
-            BindingFlags ctorFlags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-            object dropObj = Activator.CreateInstance(dropDataType, ctorFlags, null, new object[] { txtPath }, null);
-            ComIDataObject comData = (ComIDataObject)dropObj;
-            WfIDataObject wfData = (WfIDataObject)dropObj;
-
-            string[] formats = wfData.GetFormats();
-            Console.WriteLine("formats={0}", formats == null ? string.Empty : string.Join(",", formats));
-            Console.WriteLine("has_filedrop={0}", HasManagedFileDrop(wfData).ToString().ToLowerInvariant());
-            Console.WriteLine("has_com_cf_hdrop={0}", HasComCfHdrop(comData).ToString().ToLowerInvariant());
+            MethodInfo createExportDragData = shelfType.GetMethod(
+                "CreateExportDragData",
+                BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+            if (createExportDragData == null)
+            {
+                Console.Error.WriteLine("Shelf.CreateExportDragData method not found in " + exePath);
+                return 1;
+            }
 
             using (DropTargetHost host = new DropTargetHost())
             {
-                CheckEditorTextDrop(host, comData, normalizedExpected, "default", failures);
-                CheckUploadDrop(host, comData, txtPath, true, "default", failures);
+                VerifyTextOnlyCase(host, createExportDragData, new FileInfo(txtPath), Keys.None, normalizedExpected, "default_txt", failures);
+                VerifyTextOnlyCase(host, createExportDragData, new FileInfo(notePath), Keys.None, normalizedExpected, "default_note", failures);
+                VerifyTextOnlyCase(host, createExportDragData, new FileInfo(largeNotePath), Keys.None, normalizedLargeNote, "large_note", failures);
+                VerifyTextOnlyCase(host, createExportDragData, new FileInfo(txtPath), Keys.Control, normalizedExpected, "ctrl_txt", failures);
+                VerifyTextOnlyCase(host, createExportDragData, new FileInfo(notePath), Keys.Shift, normalizedExpected, "shift_note", failures);
+                VerifyFileCase(host, createExportDragData, new FileInfo(txtPath), Keys.Shift, "shift_txt", failures);
+                VerifyFileCase(host, createExportDragData, new FileInfo(oversizedTxtPath), Keys.None, "default_oversized_txt", failures);
 
-                MethodInfo createTextOnly = dropDataType.GetMethod(
-                    "CreateTextOnly",
-                    BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic,
-                    null,
-                    new[] { typeof(string) },
-                    null);
+                ExportSelectionResult ctrlOversized = InvokeCreateExportDragData(createExportDragData, new FileInfo(oversizedTxtPath), Keys.Control);
+                Console.WriteLine("ctrl_oversized_txt_blocked={0}", (ctrlOversized.DragData == null && ctrlOversized.Blocked).ToString().ToLowerInvariant());
+                if (ctrlOversized.DragData != null || !ctrlOversized.Blocked || ctrlOversized.ConfirmedData != null)
+                    failures.Add("ctrl_oversized_txt must block without FileDrop fallback");
 
-                if (createTextOnly == null)
-                {
-                    Console.WriteLine("create_text_only=unavailable");
-                }
-                else
-                {
-                    Console.WriteLine("create_text_only=available");
-                    object textOnlyObj = createTextOnly.Invoke(null, new object[] { txtPath });
-                    if (textOnlyObj == null)
-                    {
-                        failures.Add("CreateTextOnly returned null");
-                    }
-                    else
-                    {
-                        ComIDataObject textOnlyCom = (ComIDataObject)textOnlyObj;
-                        WfIDataObject textOnlyWf = (WfIDataObject)textOnlyObj;
-                        string[] textOnlyFormats = textOnlyWf.GetFormats();
-                        bool textOnlyFileDrop = HasManagedFileDrop(textOnlyWf);
-                        bool textOnlyHdrop = HasComCfHdrop(textOnlyCom);
-
-                        Console.WriteLine("textonly_formats={0}", textOnlyFormats == null ? string.Empty : string.Join(",", textOnlyFormats));
-                        Console.WriteLine("textonly_has_filedrop={0}", textOnlyFileDrop.ToString().ToLowerInvariant());
-                        Console.WriteLine("textonly_has_com_cf_hdrop={0}", textOnlyHdrop.ToString().ToLowerInvariant());
-
-                        if (textOnlyFileDrop || textOnlyHdrop)
-                            failures.Add("CreateTextOnly must not contain FileDrop or CF_HDROP");
-
-                        CheckEditorTextDrop(host, textOnlyCom, normalizedExpected, "textonly", failures);
-                        CheckUploadDrop(host, textOnlyCom, txtPath, false, "textonly", failures);
-                    }
-                }
+                ExportSelectionResult badNoteDefault = InvokeCreateExportDragData(createExportDragData, new FileInfo(badNotePath), Keys.None);
+                ExportSelectionResult badNoteShift = InvokeCreateExportDragData(createExportDragData, new FileInfo(badNotePath), Keys.Shift);
+                Console.WriteLine("bad_note_blocked={0}", (badNoteDefault.DragData == null && badNoteDefault.Blocked && badNoteShift.DragData == null && badNoteShift.Blocked).ToString().ToLowerInvariant());
+                if (badNoteDefault.DragData != null || !badNoteDefault.Blocked || badNoteDefault.ConfirmedData != null ||
+                    badNoteShift.DragData != null || !badNoteShift.Blocked || badNoteShift.ConfirmedData != null)
+                    failures.Add("bad_note must block and never export .fbnote as file");
             }
         }
         finally
@@ -372,6 +481,11 @@ class TextDrop
             {
             }
         }
+
+        uint clipSeqAfter = GetClipboardSequenceNumber();
+        Console.WriteLine("clipboard_unchanged={0}", (clipSeqBefore == clipSeqAfter).ToString().ToLowerInvariant());
+        if (clipSeqBefore != clipSeqAfter)
+            failures.Add("drag data operations modified user clipboard");
 
         if (failures.Count > 0)
         {

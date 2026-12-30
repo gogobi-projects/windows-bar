@@ -16,6 +16,8 @@ sealed partial class Shelf
     const int MaxCachedIcons = 48;
     const int MaxFallbackIcons = 24;
     const int MaxCachedLabels = 64;
+    const int MaxCachedNotes = 64;
+    const int MaxNotePreviewChars = 512;
     const int MaxFailedShellKeys = 128;
     const int MaxPendingShellQueue = 64;
     const string FolderIconKey = "<DIR>";
@@ -83,6 +85,13 @@ sealed partial class Shelf
         public string Line2;
     }
 
+    sealed class NotePreviewCacheEntry
+    {
+        public string Key;
+        public string Text;
+        public bool IsMutedPlaceholder;
+    }
+
     sealed class ShellIconRequest
     {
         public string Key;
@@ -102,6 +111,10 @@ sealed partial class Shelf
     readonly Dictionary<string, LinkedListNode<LabelCacheEntry>> labelLookup =
         new Dictionary<string, LinkedListNode<LabelCacheEntry>>(StringComparer.Ordinal);
     readonly LinkedList<LabelCacheEntry> labelOrder = new LinkedList<LabelCacheEntry>();
+
+    readonly Dictionary<string, LinkedListNode<NotePreviewCacheEntry>> noteLookup =
+        new Dictionary<string, LinkedListNode<NotePreviewCacheEntry>>(StringComparer.Ordinal);
+    readonly LinkedList<NotePreviewCacheEntry> noteOrder = new LinkedList<NotePreviewCacheEntry>();
 
     readonly object shellSync = new object();
     readonly Queue<ShellIconRequest> shellQueue = new Queue<ShellIconRequest>();
@@ -124,6 +137,11 @@ sealed partial class Shelf
     Pen selectedHoverSurfacePen;
     SolidBrush cardNameBrush;
     SolidBrush cardNameActiveBrush;
+    SolidBrush noteSurfaceBrush;
+    Pen noteSurfacePen;
+    SolidBrush noteMutedBrush;
+    SolidBrush notePlaceholderBrush;
+    StringFormat notePreviewFormat;
     ImageAttributes mutedIconAttributes;
 
     int CardCount
@@ -249,6 +267,8 @@ sealed partial class Shelf
         DisposeLruCache(fallbackLookup, fallbackOrder);
         labelLookup.Clear();
         labelOrder.Clear();
+        noteLookup.Clear();
+        noteOrder.Clear();
 
         if (cardNameFont != null) { cardNameFont.Dispose(); cardNameFont = null; }
         if (cardNameFormat != null) { cardNameFormat.Dispose(); cardNameFormat = null; }
@@ -261,6 +281,11 @@ sealed partial class Shelf
         if (selectedHoverSurfacePen != null) { selectedHoverSurfacePen.Dispose(); selectedHoverSurfacePen = null; }
         if (cardNameBrush != null) { cardNameBrush.Dispose(); cardNameBrush = null; }
         if (cardNameActiveBrush != null) { cardNameActiveBrush.Dispose(); cardNameActiveBrush = null; }
+        if (noteSurfaceBrush != null) { noteSurfaceBrush.Dispose(); noteSurfaceBrush = null; }
+        if (noteSurfacePen != null) { noteSurfacePen.Dispose(); noteSurfacePen = null; }
+        if (noteMutedBrush != null) { noteMutedBrush.Dispose(); noteMutedBrush = null; }
+        if (notePlaceholderBrush != null) { notePlaceholderBrush.Dispose(); notePlaceholderBrush = null; }
+        if (notePreviewFormat != null) { notePreviewFormat.Dispose(); notePreviewFormat = null; }
         if (mutedIconAttributes != null) { mutedIconAttributes.Dispose(); mutedIconAttributes = null; }
     }
 
@@ -313,6 +338,24 @@ sealed partial class Shelf
             cardNameBrush = new SolidBrush(Color.FromArgb(244, 244, 244));
         if (cardNameActiveBrush == null)
             cardNameActiveBrush = new SolidBrush(Color.White);
+        if (noteSurfaceBrush == null)
+            noteSurfaceBrush = new SolidBrush(Color.FromArgb(10, 255, 255, 255));
+        if (noteSurfacePen == null)
+            noteSurfacePen = new Pen(Color.FromArgb(26, 255, 255, 255), 1f);
+        if (noteMutedBrush == null)
+            noteMutedBrush = new SolidBrush(Color.FromArgb(115, 244, 244, 244));
+        if (notePlaceholderBrush == null)
+            notePlaceholderBrush = new SolidBrush(Color.FromArgb(150, 200, 206, 216));
+        if (notePreviewFormat == null)
+        {
+            notePreviewFormat = new StringFormat(StringFormat.GenericDefault)
+            {
+                Alignment = StringAlignment.Near,
+                LineAlignment = StringAlignment.Near,
+                Trimming = StringTrimming.EllipsisWord,
+                FormatFlags = StringFormatFlags.LineLimit
+            };
+        }
         if (mutedIconAttributes == null)
         {
             const float lumaR = 0.299f;
@@ -380,6 +423,12 @@ sealed partial class Shelf
 
     void DrawCard(Graphics g, Rectangle rect, FileSystemInfo item, bool isHover, bool isSelected)
     {
+        if (item != null && Bank.IsNoteFile(item))
+        {
+            DrawNoteCard(g, rect, item, isHover, isSelected);
+            return;
+        }
+
         if (isHover || isSelected)
         {
             RectangleF surfaceRect = new RectangleF(rect.X + 4f, rect.Y + 6f, rect.Width - 8f, rect.Height - 12f);
@@ -436,6 +485,162 @@ sealed partial class Shelf
             item != null ? item.Name : string.Empty,
             isDir,
             isHover || isSelected);
+    }
+
+    void DrawNoteCard(Graphics g, Rectangle rect, FileSystemInfo item, bool isHover, bool isSelected)
+    {
+        RectangleF surfaceRect = new RectangleF(rect.X + 4f, rect.Y + 6f, rect.Width - 8f, rect.Height - 12f);
+        Brush fillBrush = isSelected
+            ? (isHover ? selectedHoverSurfaceBrush : selectedSurfaceBrush)
+            : (isHover ? hoverSurfaceBrush : noteSurfaceBrush);
+        Pen borderPen = isSelected
+            ? (isHover ? selectedHoverSurfacePen : selectedSurfacePen)
+            : (isHover ? hoverSurfacePen : noteSurfacePen);
+        using (var surfacePath = MakeRoundedRect(surfaceRect, 8f))
+        {
+            g.FillPath(fillBrush, surfacePath);
+            g.DrawPath(borderPen, surfacePath);
+        }
+
+        NotePreviewCacheEntry preview = GetCachedNotePreview(item);
+        if (preview == null || string.IsNullOrEmpty(preview.Text))
+            return;
+
+        Brush textBrush;
+        if (IsTransferring(item))
+            textBrush = noteMutedBrush;
+        else if (preview.IsMutedPlaceholder)
+            textBrush = notePlaceholderBrush;
+        else if (isHover || isSelected)
+            textBrush = cardNameActiveBrush;
+        else
+            textBrush = cardNameBrush;
+
+        RectangleF textRect = new RectangleF(rect.X + 12f, rect.Y + 15f, rect.Width - 24f, rect.Height - 30f);
+        g.DrawString(preview.Text, cardNameFont, textBrush, textRect, notePreviewFormat);
+    }
+
+    NotePreviewCacheEntry GetCachedNotePreview(FileSystemInfo item)
+    {
+        string key = BuildNoteCacheKey(item);
+        LinkedListNode<NotePreviewCacheEntry> cached;
+        if (noteLookup.TryGetValue(key, out cached))
+        {
+            if (cached != noteOrder.First)
+            {
+                noteOrder.Remove(cached);
+                noteOrder.AddFirst(cached);
+            }
+            return cached.Value;
+        }
+
+        string raw = null;
+        bool truncated = false;
+        bool ok = item != null && Bank.TryReadNoteTextPrefix(item.FullName, MaxNotePreviewChars, out raw, out truncated);
+        bool isPlaceholder;
+        string display = FormatNotePreviewText(ok ? raw : null, ok && truncated, out isPlaceholder);
+
+        var entry = new NotePreviewCacheEntry
+        {
+            Key = key,
+            Text = display,
+            IsMutedPlaceholder = isPlaceholder
+        };
+        var node = new LinkedListNode<NotePreviewCacheEntry>(entry);
+        noteOrder.AddFirst(node);
+        noteLookup[key] = node;
+
+        while (noteOrder.Count > MaxCachedNotes)
+        {
+            LinkedListNode<NotePreviewCacheEntry> oldest = noteOrder.Last;
+            if (oldest == null) break;
+            noteOrder.RemoveLast();
+            noteLookup.Remove(oldest.Value.Key);
+        }
+
+        return entry;
+    }
+
+    static string BuildNoteCacheKey(FileSystemInfo item)
+    {
+        string fullPath = item != null ? (item.FullName ?? string.Empty) : string.Empty;
+        try
+        {
+            var fi = item as FileInfo;
+            if (fi != null && fi.Exists)
+                return "NOTE:" + fullPath + "|" + fi.Length + "|" + fi.LastWriteTimeUtc.Ticks;
+        }
+        catch { }
+        return "NOTE:" + fullPath;
+    }
+
+    static string FormatNotePreviewText(string raw, bool truncated, out bool isMutedPlaceholder)
+    {
+        if (raw == null)
+        {
+            isMutedPlaceholder = true;
+            return "Text note";
+        }
+        if (raw.Length == 0)
+        {
+            isMutedPlaceholder = true;
+            return "(empty note)";
+        }
+
+        var sb = new StringBuilder(raw.Length);
+        int consecutiveNewlines = 0;
+        bool sawNonNewline = false;
+
+        for (int i = 0; i < raw.Length; i++)
+        {
+            char c = raw[i];
+            if (c == '\r')
+            {
+                if (i + 1 < raw.Length && raw[i + 1] == '\n')
+                    i++;
+                if (sawNonNewline && consecutiveNewlines < 2)
+                {
+                    sb.Append('\n');
+                    consecutiveNewlines++;
+                }
+                continue;
+            }
+            if (c == '\n')
+            {
+                if (sawNonNewline && consecutiveNewlines < 2)
+                {
+                    sb.Append('\n');
+                    consecutiveNewlines++;
+                }
+                continue;
+            }
+
+            sawNonNewline = true;
+            consecutiveNewlines = 0;
+            if (c == '\t')
+                sb.Append("  ");
+            else if (c < ' ' || c == '\x007F')
+                sb.Append(' ');
+            else
+                sb.Append(c);
+        }
+
+        int end = sb.Length;
+        while (end > 0 && sb[end - 1] == '\n')
+            end--;
+
+        string formatted = sb.ToString(0, end);
+        if (string.IsNullOrWhiteSpace(formatted))
+        {
+            isMutedPlaceholder = true;
+            return "(whitespace)";
+        }
+
+        if (truncated)
+            formatted += "\u2026";
+
+        isMutedPlaceholder = false;
+        return formatted;
     }
 
     void DrawFilenameLabel(Graphics g, Rectangle cardRect, string text, bool isDirectory, bool isActive)

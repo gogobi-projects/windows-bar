@@ -16,6 +16,7 @@ using ComIDataObject = System.Runtime.InteropServices.ComTypes.IDataObject;
 internal sealed class ConfirmedDropData : DataObject, ComIDataObject
 {
     internal const int MaxTextBytes = 1024 * 1024;
+    internal const int MaxNoteBytes = 32 * 1024 * 1024;
 
     const uint DropEffectCopy = 1u;
 
@@ -74,14 +75,20 @@ internal sealed class ConfirmedDropData : DataObject, ComIDataObject
 
     static public DataObject CreateTextOnly(string path)
     {
-        string text = TryReadPlainText(path);
+        if (path == null || path.Trim().Length == 0)
+            return null;
+
+        string ext = Path.GetExtension(path);
+        string text = null;
+        if (string.Equals(ext, ".txt", StringComparison.OrdinalIgnoreCase))
+            text = TryReadPlainText(path);
+        else if (string.Equals(ext, ".fbnote", StringComparison.OrdinalIgnoreCase))
+            text = TryReadNoteText(path);
+
         if (text == null)
             return null;
 
-        DataObject textData = new DataObject();
-        textData.SetData(DataFormats.UnicodeText, true, text);
-        textData.SetData(DataFormats.Text, true, text);
-        return textData;
+        return new PlainTextDropData(text);
     }
 
     static DataObject CreateInnerDataObject(string path)
@@ -97,23 +104,21 @@ internal sealed class ConfirmedDropData : DataObject, ComIDataObject
         string text = TryReadPlainText(path);
         if (text != null)
         {
-            inner.SetData(DataFormats.UnicodeText, true, text);
-            inner.SetData(DataFormats.Text, true, text);
+            inner.SetData(DataFormats.UnicodeText, false, text);
+            inner.SetData(DataFormats.Text, false, text);
         }
 
         return inner;
     }
 
-    static string TryReadPlainText(string path)
+    static byte[] TryReadBoundedBytes(string path, int maxBytes, out int length)
     {
+        length = 0;
         if (path == null || path.Trim().Length == 0)
             return null;
 
         try
         {
-            if (!string.Equals(Path.GetExtension(path), ".txt", StringComparison.OrdinalIgnoreCase))
-                return null;
-
             FileInfo info = new FileInfo(path);
             if (!info.Exists)
                 return null;
@@ -123,7 +128,7 @@ internal sealed class ConfirmedDropData : DataObject, ComIDataObject
                 return null;
 
             long fileLength = info.Length;
-            if (fileLength > MaxTextBytes)
+            if (fileLength > maxBytes)
                 return null;
 
             using (FileStream fs = new FileStream(
@@ -134,10 +139,10 @@ internal sealed class ConfirmedDropData : DataObject, ComIDataObject
                 4096,
                 FileOptions.SequentialScan))
             {
-                int initialCap = fileLength > 0 && fileLength <= MaxTextBytes
+                int initialCap = fileLength > 0 && fileLength <= maxBytes
                     ? (int)fileLength + 1
                     : 4096;
-                byte[] buffer = new byte[Math.Min(MaxTextBytes + 1, initialCap)];
+                byte[] buffer = new byte[Math.Min(maxBytes + 1, initialCap)];
                 int totalRead = 0;
 
                 while (true)
@@ -145,9 +150,9 @@ internal sealed class ConfirmedDropData : DataObject, ComIDataObject
                     int space = buffer.Length - totalRead;
                     if (space == 0)
                     {
-                        if (buffer.Length > MaxTextBytes)
+                        if (buffer.Length > maxBytes)
                             return null;
-                        int nextSize = Math.Min(MaxTextBytes + 1, buffer.Length * 2);
+                        int nextSize = Math.Min(maxBytes + 1, buffer.Length * 2);
                         byte[] grown = new byte[nextSize];
                         Buffer.BlockCopy(buffer, 0, grown, 0, totalRead);
                         buffer = grown;
@@ -159,11 +164,12 @@ internal sealed class ConfirmedDropData : DataObject, ComIDataObject
                         break;
 
                     totalRead += read;
-                    if (totalRead > MaxTextBytes)
+                    if (totalRead > maxBytes)
                         return null;
                 }
 
-                return DecodePlainText(buffer, totalRead);
+                length = totalRead;
+                return buffer;
             }
         }
         catch (ArgumentException)
@@ -183,6 +189,46 @@ internal sealed class ConfirmedDropData : DataObject, ComIDataObject
             return null;
         }
         catch (SecurityException)
+        {
+            return null;
+        }
+    }
+
+    static string TryReadPlainText(string path)
+    {
+        if (path == null || !string.Equals(Path.GetExtension(path), ".txt", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        int length;
+        byte[] bytes = TryReadBoundedBytes(path, MaxTextBytes, out length);
+        if (bytes == null)
+            return null;
+
+        return DecodePlainText(bytes, length);
+    }
+
+    static string TryReadNoteText(string path)
+    {
+        if (path == null || !string.Equals(Path.GetExtension(path), ".fbnote", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        int length;
+        byte[] bytes = TryReadBoundedBytes(path, MaxNoteBytes, out length);
+        if (bytes == null)
+            return null;
+
+        if (length == 0)
+            return string.Empty;
+
+        try
+        {
+            return new UTF8Encoding(false, true).GetString(bytes, 0, length);
+        }
+        catch (DecoderFallbackException)
+        {
+            return null;
+        }
+        catch (ArgumentException)
         {
             return null;
         }
@@ -417,11 +463,10 @@ internal sealed class ConfirmedDropData : DataObject, ComIDataObject
         }
     }
 
-    IEnumFORMATETC ComIDataObject.EnumFormatEtc(DATADIR direction)
+    static IEnumFORMATETC OrderComEnumFormatEtc(IEnumFORMATETC innerEnum)
     {
-        IEnumFORMATETC innerEnum = innerCom.EnumFormatEtc(direction);
-        if (direction != DATADIR.DATADIR_GET || innerEnum == null)
-            return innerEnum;
+        if (innerEnum == null)
+            return null;
 
         List<FORMATETC> items = new List<FORMATETC>();
         FORMATETC[] buf = new FORMATETC[1];
@@ -454,6 +499,15 @@ internal sealed class ConfirmedDropData : DataObject, ComIDataObject
         return new OrderedEnumFormatEtc(sorted, 0);
     }
 
+    IEnumFORMATETC ComIDataObject.EnumFormatEtc(DATADIR direction)
+    {
+        IEnumFORMATETC innerEnum = innerCom.EnumFormatEtc(direction);
+        if (direction != DATADIR.DATADIR_GET || innerEnum == null)
+            return innerEnum;
+
+        return OrderComEnumFormatEtc(innerEnum);
+    }
+
     int ComIDataObject.DAdvise(ref FORMATETC pFormatetc, ADVF advf, IAdviseSink adviseSink, out int connection)
     {
         return innerCom.DAdvise(ref pFormatetc, advf, adviseSink, out connection);
@@ -467,6 +521,89 @@ internal sealed class ConfirmedDropData : DataObject, ComIDataObject
     int ComIDataObject.EnumDAdvise(out IEnumSTATDATA enumAdvise)
     {
         return innerCom.EnumDAdvise(out enumAdvise);
+    }
+
+    sealed class PlainTextDropData : DataObject, ComIDataObject
+    {
+        readonly ComIDataObject innerCom;
+
+        public PlainTextDropData(string text)
+            : this(CreatePlainTextInner(text))
+        {
+        }
+
+        PlainTextDropData(DataObject inner)
+            : base((object)inner)
+        {
+            this.innerCom = inner;
+        }
+
+        static DataObject CreatePlainTextInner(string text)
+        {
+            DataObject inner = new DataObject();
+            inner.SetData(DataFormats.UnicodeText, false, text);
+            inner.SetData(DataFormats.Text, false, text);
+            return inner;
+        }
+
+        public override string[] GetFormats()
+        {
+            return OrderManagedFormats(base.GetFormats());
+        }
+
+        public override string[] GetFormats(bool autoConvert)
+        {
+            return OrderManagedFormats(base.GetFormats(autoConvert));
+        }
+
+        void ComIDataObject.GetData(ref FORMATETC format, out STGMEDIUM medium)
+        {
+            innerCom.GetData(ref format, out medium);
+        }
+
+        void ComIDataObject.GetDataHere(ref FORMATETC format, ref STGMEDIUM medium)
+        {
+            innerCom.GetDataHere(ref format, ref medium);
+        }
+
+        int ComIDataObject.QueryGetData(ref FORMATETC format)
+        {
+            return innerCom.QueryGetData(ref format);
+        }
+
+        int ComIDataObject.GetCanonicalFormatEtc(ref FORMATETC formatIn, out FORMATETC formatOut)
+        {
+            return innerCom.GetCanonicalFormatEtc(ref formatIn, out formatOut);
+        }
+
+        void ComIDataObject.SetData(ref FORMATETC formatIn, ref STGMEDIUM medium, bool release)
+        {
+            innerCom.SetData(ref formatIn, ref medium, release);
+        }
+
+        IEnumFORMATETC ComIDataObject.EnumFormatEtc(DATADIR direction)
+        {
+            IEnumFORMATETC innerEnum = innerCom.EnumFormatEtc(direction);
+            if (direction != DATADIR.DATADIR_GET || innerEnum == null)
+                return innerEnum;
+
+            return OrderComEnumFormatEtc(innerEnum);
+        }
+
+        int ComIDataObject.DAdvise(ref FORMATETC pFormatetc, ADVF advf, IAdviseSink adviseSink, out int connection)
+        {
+            return innerCom.DAdvise(ref pFormatetc, advf, adviseSink, out connection);
+        }
+
+        void ComIDataObject.DUnadvise(int connection)
+        {
+            innerCom.DUnadvise(connection);
+        }
+
+        int ComIDataObject.EnumDAdvise(out IEnumSTATDATA enumAdvise)
+        {
+            return innerCom.EnumDAdvise(out enumAdvise);
+        }
     }
 
     sealed class OrderedEnumFormatEtc : IEnumFORMATETC
