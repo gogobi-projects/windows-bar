@@ -1,6 +1,6 @@
 # File Bank
 
-A small black shelf for the edge of your Windows desktop. Drag the bar along an edge or leave it wrapped around a corner. When the shelf is open, drag its black margin to move it. The shelf shrinks as you drag. Hover to browse colored icons on a black panel and scroll to see more.
+A small black shelf for your Windows desktop. Drag it anywhere on the screen. It stays where you release it without snapping to the nearest edge. When the shelf is open, drag its black margin to move it. The shelf shrinks as you drag. Hover to browse colored icons on a black panel and scroll to see more.
 
 ## Build and run
 
@@ -18,13 +18,13 @@ To check that icons stay anchored as the panel opens, run `..\perf\reveal.ps1 -E
 
 ## Using the shelf
 
-- Drop files or folders on the bar, or click it and press **Ctrl+V** after copying items in Explorer.
+- Drop files or folders on the bar, or hover over it and press **Ctrl+V**. Pasting plain text creates a UTF-8 `.txt` file. You can also right-click the shelf to paste.
 - When you drag an icon to empty Desktop space, File Bank clears the entry only after the copy finishes. The original source stays untouched. Use **Ctrl+C** to keep the entry when copying out.
-- Drop onto the Desktop background to keep both copies when names match. For example, a second `Report.pdf` becomes `Report (2).pdf`. This behavior applies only to drags from File Bank.
+- Drop onto empty Desktop space to place the icon near the pointer. Windows grid and auto-arrange settings can affect its final position. File Bank keeps both copies when names match. For example, a second `Report.pdf` becomes `Report (2).pdf`. This behavior applies only to drags from File Bank.
 - Double-click to locate a saved copy. Right-click for more options or to exit.
 
 Icons turn gray during a drag or tracked Desktop copy. Failed, canceled, and unconfirmed drops restore the color and keep the item. Other Windows destinations must explicitly report a completed copy before the drag returns. Use Restore removed to recover recently confirmed external transfers. Browsers usually cannot report website upload completion through Windows drag and drop. After you verify success on the site, right-click the item and choose Remove from bank.
 
 File Bank stores independent copies in `FileBankData` beside the executable. Keep that directory when moving or updating the app. Deleting it removes the saved copies and dock position.
 
-Storage is limited by free disk space. File Bank skips whole drives, folders containing the bank, and items containing links or reparse points. Clipboard paste accepts Explorer items.
+Storage is limited by free disk space. File Bank skips whole drives, folders containing the bank, and items containing links or reparse points. Clipboard paste accepts Explorer items and text.

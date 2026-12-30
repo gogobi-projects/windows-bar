@@ -15,16 +15,25 @@ sealed partial class Shelf : Form
     enum Mode { Idle, Handle, Moving, File, Export }
 
     const int WM_SETTINGCHANGE = 0x001A;
+    const int WM_ACTIVATEAPP = 0x001C;
     const int WM_DISPLAYCHANGE = 0x007E;
     const int WM_NCHITTEST = 0x0084;
+    const int WM_KEYDOWN = 0x0100;
+    const int WM_SYSKEYDOWN = 0x0104;
     const int WM_MOUSEMOVE = 0x0200;
     const int WM_MOUSELEAVE = 0x02A3;
+    const int WM_HOTKEY = 0x0312;
     const int SPI_SETWORKAREA = 0x002F;
     const int WS_EX_TOOLWINDOW = 0x00000080;
     const int WS_EX_LAYERED = 0x00080000;
     const int HTTRANSPARENT = -1;
     const int HTCLIENT = 1;
     const uint TME_LEAVE = 0x00000002;
+    const uint MOD_CONTROL = 0x0002;
+    const uint MOD_NOREPEAT = 0x4000;
+    const int PasteHotkeyId = 0x4642;
+    const int ClipboardRetryAttempts = 5;
+    const int ClipboardRetryDelayMs = 25;
 
     const double ExpandDurationMs = 300.0;
     const double CloseDurationMs = 150.0;
@@ -276,7 +285,7 @@ sealed partial class Shelf : Form
     double fraction = .43;
     bool expanded, dropping, modal, desktopDrop, suppressHoverUntilCollapsed;
     DragDropEffects lastDragEffect;
-    Point start;
+    Point start, desktopDropPoint;
     Rectangle grip, body;
     int first, selected = -1, hover = -1, wheel, pending;
     FileSystemInfo[] files;
@@ -298,6 +307,10 @@ sealed partial class Shelf : Form
     bool pointerInside;
     bool mouseLeaveTracking;
     bool handlingMouseLeave;
+    bool pasteHotkeyRegistered;
+    IntPtr pasteHotkeyHwnd;
+    bool suppressHotkeyUntilPointerActivity;
+    bool menuClosedHooked;
     Task queue = Task.FromResult(0);
     bool uiResourcesDisposed;
 
@@ -321,6 +334,9 @@ sealed partial class Shelf : Form
 
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
     [DllImport("user32.dll", SetLastError = true)] static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT lpEventTrack);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(NativePoint pt);
     [STAThread] static void Main() {
         SetProcessDPIAware();
         Application.EnableVisualStyles();
@@ -351,12 +367,18 @@ sealed partial class Shelf : Form
         if (File.Exists(settings)) {
             var a = File.ReadAllLines(settings);
             int side, pos;
-            if (a.Length == 3 && int.TryParse(a[0], out side) && side >= 0 && side <= 3 &&
+            if (a.Length >= 3 && int.TryParse(a[0], out side) && side >= 0 && side <= 3 &&
                 int.TryParse(a[1], out pos) && pos >= 0 && pos <= 10000) {
                 edge = (Edge)side;
                 fraction = pos / 10000.0;
                 var screen = Screen.AllScreens.FirstOrDefault(s => s.DeviceName == a[2]);
                 if (screen != null) area = screen.WorkingArea;
+                int relX, relY;
+                if (a.Length >= 6 && a[3] == "free" &&
+                    int.TryParse(a[4], out relX) && int.TryParse(a[5], out relY)) {
+                    freeMode = true;
+                    ClampFreeCenter(area.Left + relX, area.Top + relY, Vertical, out freeCenterX, out freeCenterY);
+                }
             }
         }
         animation = new AnimationClock(this, OnAnimationTick);
@@ -364,12 +386,17 @@ sealed partial class Shelf : Form
         timer.Tick += delegate {
             if (!expanded && !dropping) {
                 timer.Stop();
+                SyncPasteHotkey();
                 return;
             }
-            if (mode != Mode.Idle || menu.Visible || modal || dropping) return;
+            if (mode != Mode.Idle || menu.Visible || modal || dropping) {
+                SyncPasteHotkey();
+                return;
+            }
             if (IsCursorOnShelf()) {
                 pointerInside = true;
                 leaveAtTicks = DeadlineTicks(LeaveCollapseDelayMs);
+                SyncPasteHotkey();
                 return;
             }
             if (pointerInside) {
@@ -377,6 +404,7 @@ sealed partial class Shelf : Form
                 long leaveDeadline = DeadlineTicks(LeaveCollapseDelayMs);
                 if (leaveAtTicks > leaveDeadline) leaveAtTicks = leaveDeadline;
             }
+            SyncPasteHotkey();
             if (expanded && Stopwatch.GetTimestamp() >= leaveAtTicks) Expand(false);
         };
         Task.Run(delegate {
@@ -397,6 +425,7 @@ sealed partial class Shelf : Form
     }
 
     void DisposeUiResources() {
+        UnregisterPasteHotkey();
         if (uiResourcesDisposed) return;
         uiResourcesDisposed = true;
         if (animation != null) animation.Dispose();
@@ -433,6 +462,65 @@ sealed partial class Shelf : Form
         return liveBounds.Contains(cursor) && ContainsShelfPoint(pt);
     }
 
+    bool IsPointerOverVisibleShelf() {
+        if (!IsHandleCreated || IsDisposed || !Visible) return false;
+        if (!IsCursorOnShelf()) return false;
+        Point cursor = Cursor.Position;
+        return WindowFromPoint(new NativePoint { x = cursor.X, y = cursor.Y }) == Handle;
+    }
+
+    bool ShouldRegisterPasteHotkey() {
+        return IsHandleCreated && !IsDisposed && !Disposing && Visible &&
+               expanded && pointerInside &&
+               mode == Mode.Idle && !dropping && !modal && !menu.Visible &&
+               !ContainsFocus && !suppressHotkeyUntilPointerActivity &&
+               IsPointerOverVisibleShelf();
+    }
+
+    void SyncPasteHotkey() {
+        if (ShouldRegisterPasteHotkey()) {
+            if (!pasteHotkeyRegistered) {
+                if (RegisterHotKey(Handle, PasteHotkeyId, MOD_CONTROL | MOD_NOREPEAT, (uint)Keys.V)) {
+                    pasteHotkeyRegistered = true;
+                    pasteHotkeyHwnd = Handle;
+                }
+            }
+        } else {
+            UnregisterPasteHotkey();
+        }
+    }
+
+    void UnregisterPasteHotkey() {
+        if (!pasteHotkeyRegistered) return;
+        IntPtr hwnd = pasteHotkeyHwnd != IntPtr.Zero ? pasteHotkeyHwnd : (IsHandleCreated ? Handle : IntPtr.Zero);
+        pasteHotkeyRegistered = false;
+        pasteHotkeyHwnd = IntPtr.Zero;
+        if (hwnd != IntPtr.Zero) {
+            UnregisterHotKey(hwnd, PasteHotkeyId);
+        }
+    }
+
+    protected override void OnActivated(EventArgs e) {
+        base.OnActivated(e);
+        SyncPasteHotkey();
+    }
+
+    protected override void OnDeactivate(EventArgs e) {
+        suppressHotkeyUntilPointerActivity = true;
+        UnregisterPasteHotkey();
+        base.OnDeactivate(e);
+    }
+
+    protected override void OnVisibleChanged(EventArgs e) {
+        base.OnVisibleChanged(e);
+        SyncPasteHotkey();
+    }
+
+    protected override void OnHandleDestroyed(EventArgs e) {
+        UnregisterPasteHotkey();
+        base.OnHandleDestroyed(e);
+    }
+
     void EnsureMouseLeaveTracking() {
         if (mouseLeaveTracking || !IsHandleCreated || IsDisposed) return;
         var tme = new TRACKMOUSEEVENT {
@@ -446,6 +534,7 @@ sealed partial class Shelf : Form
 
     void HandlePointerLeave() {
         if (hover != -1) { hover = -1; PresentFrame(); }
+        suppressHotkeyUntilPointerActivity = false;
         if (pointerInside) {
             pointerInside = false;
             if (expanded) {
@@ -453,6 +542,7 @@ sealed partial class Shelf : Form
                 timer.Start();
             }
         }
+        UnregisterPasteHotkey();
     }
 
     protected override void WndProc(ref Message m) {
@@ -473,9 +563,11 @@ sealed partial class Shelf : Form
             if (ContainsShelfPoint(client)) {
                 EnsureMouseLeaveTracking();
                 if (mode == Mode.Idle && !dropping && !suppressHoverUntilCollapsed && MouseButtons == MouseButtons.None) {
+                    suppressHotkeyUntilPointerActivity = false;
                     pointerInside = true;
                     if (!expanded) Expand(true);
                     else leaveAtTicks = DeadlineTicks(LeaveCollapseDelayMs);
+                    SyncPasteHotkey();
                 }
             }
             base.WndProc(ref m);
@@ -492,6 +584,19 @@ sealed partial class Shelf : Form
                 if (stillNeedsLeave) HandlePointerLeave();
             }
             return;
+        }
+        if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == PasteHotkeyId) {
+            if (ShouldRegisterPasteHotkey()) {
+                Paste();
+            } else {
+                UnregisterPasteHotkey();
+            }
+            m.Result = IntPtr.Zero;
+            return;
+        }
+        if (m.Msg == WM_ACTIVATEAPP && m.WParam == IntPtr.Zero) {
+            suppressHotkeyUntilPointerActivity = true;
+            UnregisterPasteHotkey();
         }
         base.WndProc(ref m);
         if (m.Msg == WM_DISPLAYCHANGE || (m.Msg == WM_SETTINGCHANGE && m.WParam.ToInt32() == SPI_SETWORKAREA)) {
@@ -576,11 +681,17 @@ sealed partial class Shelf : Form
             timer.Start();
         } else {
             pointerInside = false;
+            suppressHotkeyUntilPointerActivity = false;
             leaveAtTicks = 0;
             timer.Stop();
+            UnregisterPasteHotkey();
         }
-        if (expanded == show) return;
+        if (expanded == show) {
+            if (show) SyncPasteHotkey();
+            return;
+        }
         StartTransition(show, show ? ExpandDurationMs : CloseDurationMs);
+        if (show) SyncPasteHotkey();
     }
 
     void ShowError(string message) {
@@ -651,13 +762,15 @@ sealed partial class Shelf : Form
         if (item == null || !inFlight.Add(item.FullName)) return;
         pending++;
         PresentFrame();
+        Point dropPoint = desktopDropPoint;
         string error = null;
+        string exportedPath = null;
         var previous = queue;
         string targetDir = desktopDirectory;
         queue = Task.Run(async delegate {
             await previous.ConfigureAwait(false);
             try {
-                Export.CopyUniqueAtomic(item, targetDir);
+                exportedPath = Export.CopyUniqueAtomic(item, targetDir);
                 bank.Remove(item);
             } catch (Exception ex) {
                 error = ex.Message;
@@ -671,11 +784,60 @@ sealed partial class Shelf : Form
             RefreshFiles(true);
             if (error != null) ShowError(error);
         });
+        if (!string.IsNullOrEmpty(exportedPath)) {
+            await Export.PositionDesktopItemAsync(exportedPath, dropPoint).ConfigureAwait(false);
+        }
+    }
+
+    sealed class WinFormsPasteDataObject : Bank.IPasteDataObject {
+        readonly IDataObject data;
+        public WinFormsPasteDataObject(IDataObject data) { this.data = data; }
+        public bool GetDataPresent(string format, bool autoConvert) {
+            return data != null && data.GetDataPresent(format, autoConvert);
+        }
+        public object GetData(string format, bool autoConvert) {
+            return data == null ? null : data.GetData(format, autoConvert);
+        }
+    }
+
+    static Bank.IPasteDataObject ReadClipboardDataObject() {
+        var data = Clipboard.GetDataObject();
+        return data == null ? null : new WinFormsPasteDataObject(data);
+    }
+
+    async void ImportText(string text) {
+        if (string.IsNullOrEmpty(text)) return;
+        Expand(true);
+        pending++;
+        PresentFrame();
+        string error = null;
+        var previous = queue;
+        queue = Task.Run(async delegate {
+            await previous.ConfigureAwait(false);
+            try { bank.AddText(text); }
+            catch (Exception ex) { error = ex.Message; }
+        });
+        await queue.ConfigureAwait(false);
+        RunOnUi(delegate {
+            if (IsDisposed) return;
+            pending--;
+            RefreshFiles(false);
+            if (error != null) ShowError(error);
+        });
     }
 
     void Paste() {
-        try { Import(Clipboard.GetFileDropList().Cast<string>().ToArray()); }
-        catch (Exception e) { ShowError(e.Message); }
+        try {
+            var payload = Bank.ReadPastePayloadWithRetry(ReadClipboardDataObject, ClipboardRetryAttempts, ClipboardRetryDelayMs);
+            if (payload == null) return;
+            if (payload.Paths != null && payload.Paths.Length > 0) {
+                Import(payload.Paths);
+            } else if (!string.IsNullOrEmpty(payload.Text)) {
+                ImportText(payload.Text);
+            }
+        } catch (Exception e) {
+            ShowError(e.Message);
+        }
     }
 
     protected override void OnDragEnter(DragEventArgs e) {
@@ -707,8 +869,10 @@ sealed partial class Shelf : Form
 
     protected override void OnQueryContinueDrag(QueryContinueDragEventArgs qcdevent) {
         if (mode == Mode.Export && qcdevent != null && qcdevent.Action == DragAction.Drop && !qcdevent.EscapePressed) {
-            if ((lastDragEffect & DragDropEffects.Copy) != 0 && Export.IsDesktopBackground(Cursor.Position)) {
+            Point dropPoint = Cursor.Position;
+            if ((lastDragEffect & DragDropEffects.Copy) != 0 && Export.IsDesktopBackground(dropPoint)) {
                 desktopDrop = true;
+                desktopDropPoint = dropPoint;
                 qcdevent.Action = DragAction.Cancel;
                 return;
             }
@@ -788,6 +952,10 @@ sealed partial class Shelf : Form
 
     void MenuAt(Point p, int i) {
         if (IsDisposed || Disposing) return;
+        if (!menuClosedHooked) {
+            menuClosedHooked = true;
+            menu.Closed += delegate { SyncPasteHotkey(); };
+        }
         if (menu.Visible) menu.Close();
         menu.Items.Clear();
         if (i >= 0 && files != null && i < files.Length) {
@@ -798,7 +966,7 @@ sealed partial class Shelf : Form
             if (IsTransferring(f)) removeItem.Enabled = false;
             menu.Items.Add(new ToolStripSeparator());
         }
-        menu.Items.Add("Paste items", null, (s, e) => Paste());
+        menu.Items.Add("Paste", null, (s, e) => Paste());
         var archived = bank.LoadArchived();
         if (archived.Length > 0) {
             var restoreMenu = new ToolStripMenuItem("Restore removed");
@@ -818,75 +986,44 @@ sealed partial class Shelf : Form
             menu.Items.Add(restoreMenu);
         }
         menu.Items.Add("Exit File Bank", null, (s, e) => Close());
+        UnregisterPasteHotkey();
         menu.Show(this, p);
     }
 
     void BeginHandleGrab(Point screenStart) {
         mode = Mode.Handle;
         grabEdge = edge;
+        double cx, cy;
+        GetCurrentCollapsedCenter(out cx, out cy);
         grabStartCoord = Vertical ? screenStart.Y : screenStart.X;
-        double anchorCoord = Vertical
-            ? area.Top + fraction * AreaHeight
-            : area.Left + fraction * AreaWidth;
-        grabOffset = anchorCoord - grabStartCoord;
+        grabOffset = (Vertical ? cy : cx) - grabStartCoord;
+        grabOffsetX = cx - screenStart.X;
+        grabOffsetY = cy - screenStart.Y;
         hasGrabOffset = true;
     }
 
     Point ApplyGrabOffset(Point pt) {
-        if (!hasGrabOffset || Screen.FromPoint(pt).WorkingArea != area)
+        if (!hasGrabOffset)
             return pt;
-
-        const double cornerZone = 48.0;
-        if (grabEdge == Edge.Left || grabEdge == Edge.Right) {
-            double effective = grabOffset;
-            if (grabOffset > 0.0) {
-                double startDist = Math.Min(cornerZone, Math.Max(1.0, grabStartCoord - area.Top));
-                double dist = Math.Max(0.0, pt.Y - area.Top);
-                if (dist < startDist) effective *= dist / startDist;
-            } else if (grabOffset < 0.0) {
-                double startDist = Math.Min(cornerZone, Math.Max(1.0, area.Bottom - grabStartCoord));
-                double dist = Math.Max(0.0, area.Bottom - pt.Y);
-                if (dist < startDist) effective *= dist / startDist;
-            }
-            int y = (int)Math.Round(Math.Max(area.Top, Math.Min(area.Bottom, pt.Y + effective)));
-            return new Point(pt.X, y);
-        } else {
-            double effective = grabOffset;
-            if (grabOffset > 0.0) {
-                double startDist = Math.Min(cornerZone, Math.Max(1.0, grabStartCoord - area.Left));
-                double dist = Math.Max(0.0, pt.X - area.Left);
-                if (dist < startDist) effective *= dist / startDist;
-            } else if (grabOffset < 0.0) {
-                double startDist = Math.Min(cornerZone, Math.Max(1.0, area.Right - grabStartCoord));
-                double dist = Math.Max(0.0, area.Right - pt.X);
-                if (dist < startDist) effective *= dist / startDist;
-            }
-            int x = (int)Math.Round(Math.Max(area.Left, Math.Min(area.Right, pt.X + effective)));
-            return new Point(x, pt.Y);
-        }
+        return new Point(
+            (int)Math.Round(pt.X + grabOffsetX),
+            (int)Math.Round(pt.Y + grabOffsetY));
     }
 
     void MoveFollowingPointer(Point pt) {
-        Edge prevEdge = edge;
         Point target = ApplyGrabOffset(pt);
-        MoveTo(target);
-        if (edge != prevEdge) {
-            bool prevVert = prevEdge == Edge.Left || prevEdge == Edge.Right;
-            bool nextVert = edge == Edge.Left || edge == Edge.Right;
-            if (prevVert != nextVert) {
-                hasGrabOffset = false;
-                grabOffset = 0.0;
-            }
-            grabEdge = edge;
-        }
+        MoveFree(pt, target);
+        grabEdge = edge;
     }
 
     protected override void OnMouseEnter(EventArgs e) {
         base.OnMouseEnter(e);
         if (IsHandleCreated && !IsDisposed) EnsureMouseLeaveTracking();
         if (mode == Mode.Idle && !dropping && !suppressHoverUntilCollapsed && MouseButtons == MouseButtons.None) {
+            suppressHotkeyUntilPointerActivity = false;
             pointerInside = true;
             Expand(true);
+            SyncPasteHotkey();
         }
     }
 
@@ -974,7 +1111,25 @@ sealed partial class Shelf : Form
     protected override void OnMouseUp(MouseEventArgs e) {
         if (mode == Mode.Moving) {
             Rectangle liveBounds = LiveBounds();
-            try { File.WriteAllLines(settings, new[] { ((int)edge).ToString(), ((int)Math.Round(fraction * 10000)).ToString(), Screen.FromRectangle(liveBounds).DeviceName }); }
+            Edge saveEdge = freeMode ? ChooseOpenEdge(freeCenterX, freeCenterY, Vertical) : edge;
+            if (freeMode && openness <= 0.001) edge = saveEdge;
+            try {
+                var lines = freeMode
+                    ? new[] {
+                        ((int)saveEdge).ToString(),
+                        ((int)Math.Round(fraction * 10000)).ToString(),
+                        Screen.FromRectangle(liveBounds).DeviceName,
+                        "free",
+                        ((int)Math.Round(freeCenterX - area.Left)).ToString(),
+                        ((int)Math.Round(freeCenterY - area.Top)).ToString()
+                    }
+                    : new[] {
+                        ((int)saveEdge).ToString(),
+                        ((int)Math.Round(fraction * 10000)).ToString(),
+                        Screen.FromRectangle(liveBounds).DeviceName
+                    };
+                File.WriteAllLines(settings, lines);
+            }
             catch (Exception ex) { ShowError("Could not save position: " + ex.Message); }
         } else if (mode == Mode.Handle) {
             Expand(true);
@@ -999,7 +1154,11 @@ sealed partial class Shelf : Form
 
     protected override bool ProcessCmdKey(ref Message m, Keys keys) {
         if (keys == Keys.Escape) Expand(false);
-        else if (keys == (Keys.Control | Keys.V)) Paste();
+        else if (keys == (Keys.Control | Keys.V)) {
+            if ((m.Msg != WM_KEYDOWN && m.Msg != WM_SYSKEYDOWN) || (m.LParam.ToInt64() & 0x40000000L) == 0) {
+                Paste();
+            }
+        }
         else if (selected >= 0 && selected < files.Length && keys == (Keys.Control | Keys.C)) Copy(files[selected]);
         else if (selected >= 0 && selected < files.Length && keys == Keys.Delete) Remove(files[selected]);
         else return base.ProcessCmdKey(ref m, keys);

@@ -1,17 +1,41 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Specialized;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
 
 internal sealed class Bank
 {
+    internal interface IPasteDataObject
+    {
+        bool GetDataPresent(string format, bool autoConvert);
+        object GetData(string format, bool autoConvert);
+    }
+
+    internal sealed class PastePayload
+    {
+        public string[] Paths { get; private set; }
+        public string Text { get; private set; }
+
+        public PastePayload(string[] paths, string text)
+        {
+            Paths = paths;
+            Text = text;
+        }
+    }
+
     public static readonly TimeSpan MinArchiveGrace = TimeSpan.FromHours(24);
 
     readonly DirectoryInfo root;
     readonly string archivePath;
     readonly object index = new object();
     long lastTick;
+    string lastTextStamp;
+    int lastTextSeq;
 
     public Bank(string root)
     {
@@ -180,6 +204,165 @@ internal sealed class Bank
             TryDeleteDirectory(staging.FullName);
             throw;
         }
+    }
+
+    string NextUniqueTextFileNameLocked()
+    {
+        var existingNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var dir in root.GetDirectories())
+        {
+            if (!IsEntry(dir)) continue;
+            foreach (var item in dir.GetFileSystemInfos())
+                existingNames.Add(item.Name);
+        }
+
+        string stamp = DateTime.Now.ToString("yyyy-MM-dd HH-mm-ss", CultureInfo.InvariantCulture);
+        if (!string.Equals(lastTextStamp, stamp, StringComparison.Ordinal))
+        {
+            lastTextStamp = stamp;
+            lastTextSeq = 0;
+        }
+
+        int seq = lastTextSeq + 1;
+        while (true)
+        {
+            string candidate = seq == 1
+                ? "Text " + stamp + ".txt"
+                : "Text " + stamp + " (" + seq.ToString(CultureInfo.InvariantCulture) + ").txt";
+            if (!existingNames.Contains(candidate))
+            {
+                lastTextSeq = seq;
+                return candidate;
+            }
+            seq++;
+        }
+    }
+
+    public FileSystemInfo AddText(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+            throw new ArgumentException("Clipboard does not contain text.", "text");
+
+        var staging = root.CreateSubdirectory("." + Guid.NewGuid().ToString("N"));
+        string tempPath = Path.Combine(staging.FullName, "paste.tmp");
+        try
+        {
+            File.WriteAllText(tempPath, text, new UTF8Encoding(false));
+            lock (index)
+            {
+                string fileName = NextUniqueTextFileNameLocked();
+                string stagedFile = Path.Combine(staging.FullName, fileName);
+                File.Move(tempPath, stagedFile);
+                string destination = NextEntryPath(root.FullName);
+                Directory.Move(staging.FullName, destination);
+                return new FileInfo(Path.Combine(destination, fileName));
+            }
+        }
+        catch
+        {
+            TryDeleteDirectory(staging.FullName);
+            throw;
+        }
+    }
+
+    internal static PastePayload ExtractPastePayload(IPasteDataObject data)
+    {
+        if (data == null) return null;
+
+        if (data.GetDataPresent("FileDrop", true))
+        {
+            object raw = data.GetData("FileDrop", true);
+            var paths = ExtractDropPaths(raw);
+            if (paths.Length > 0)
+                return new PastePayload(paths, null);
+        }
+
+        string text = ExtractPlainText(data);
+        if (!string.IsNullOrEmpty(text))
+            return new PastePayload(null, text);
+
+        return null;
+    }
+
+    static string[] ExtractDropPaths(object raw)
+    {
+        var list = new List<string>();
+        var array = raw as string[];
+        if (array != null)
+        {
+            for (int i = 0; i < array.Length; i++)
+            {
+                if (!string.IsNullOrWhiteSpace(array[i]))
+                    list.Add(array[i]);
+            }
+            return list.ToArray();
+        }
+
+        var collection = raw as StringCollection;
+        if (collection != null)
+        {
+            foreach (string item in collection)
+            {
+                if (!string.IsNullOrWhiteSpace(item))
+                    list.Add(item);
+            }
+            return list.ToArray();
+        }
+
+        var enumerable = raw as IEnumerable<string>;
+        if (enumerable != null)
+        {
+            foreach (string item in enumerable)
+            {
+                if (!string.IsNullOrWhiteSpace(item))
+                    list.Add(item);
+            }
+        }
+        return list.ToArray();
+    }
+
+    static string ExtractPlainText(IPasteDataObject data)
+    {
+        string text = null;
+        if (data.GetDataPresent("UnicodeText", true))
+            text = data.GetData("UnicodeText", true) as string;
+        if (string.IsNullOrEmpty(text) && data.GetDataPresent("Text", true))
+            text = data.GetData("Text", true) as string;
+        return string.IsNullOrEmpty(text) ? null : text;
+    }
+
+    internal static PastePayload ReadPastePayloadWithRetry(Func<IPasteDataObject> readDataObject, int maxAttempts, int delayMs)
+    {
+        if (readDataObject == null) throw new ArgumentNullException("readDataObject");
+        if (maxAttempts < 1) maxAttempts = 1;
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return ExtractPastePayload(readDataObject());
+            }
+            catch (ExternalException)
+            {
+                if (attempt >= maxAttempts) throw;
+                if (delayMs > 0) Thread.Sleep(delayMs);
+            }
+        }
+    }
+
+    internal FileSystemInfo[] AddPaste(IPasteDataObject data)
+    {
+        var payload = ExtractPastePayload(data);
+        if (payload == null) return new FileSystemInfo[0];
+        if (payload.Paths != null && payload.Paths.Length > 0)
+        {
+            var added = new List<FileSystemInfo>(payload.Paths.Length);
+            for (int i = 0; i < payload.Paths.Length; i++)
+                added.Add(Add(payload.Paths[i]));
+            return added.ToArray();
+        }
+        if (!string.IsNullOrEmpty(payload.Text))
+            return new FileSystemInfo[] { AddText(payload.Text) };
+        return new FileSystemInfo[0];
     }
 
     public void Remove(FileSystemInfo item)

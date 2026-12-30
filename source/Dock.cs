@@ -28,6 +28,14 @@ sealed partial class Shelf
     int lastCornerIndex = -2;
     int lastStraightEdge = -1;
     double lastStraightU = double.NaN;
+    bool freeMode;
+    double freeCenterX;
+    double freeCenterY;
+    double grabOffsetX;
+    double grabOffsetY;
+    bool lastArrangeFreeMode;
+    double lastArrangeFreeX = double.NaN;
+    double lastArrangeFreeY = double.NaN;
 
     double AreaWidth { get { return Math.Max(1.0, area.Width); } }
     double AreaHeight { get { return Math.Max(1.0, area.Height); } }
@@ -402,11 +410,94 @@ sealed partial class Shelf
         }
     }
 
+    void ClampFreeCenter(double cx, double cy, bool vertical, out double outX, out double outY)
+    {
+        double w = AreaWidth, h = AreaHeight;
+        double minDim = Math.Min(w, h);
+        double maxLen = Math.Min(RailLength, minDim * 1.5);
+        double t = Math.Min(RailThickness, minDim * 0.45);
+        double halfW = (vertical ? t : maxLen) * 0.5;
+        double halfH = (vertical ? maxLen : t) * 0.5;
+        double minX = area.Left + halfW;
+        double maxX = area.Right - halfW;
+        double minY = area.Top + halfH;
+        double maxY = area.Bottom - halfH;
+        outX = minX <= maxX ? Math.Max(minX, Math.Min(maxX, cx)) : (area.Left + area.Right) * 0.5;
+        outY = minY <= maxY ? Math.Max(minY, Math.Min(maxY, cy)) : (area.Top + area.Bottom) * 0.5;
+    }
+
+    void GetCurrentCollapsedCenter(out double cx, out double cy)
+    {
+        if (freeMode) {
+            ClampFreeCenter(freeCenterX, freeCenterY, Vertical, out cx, out cy);
+            return;
+        }
+        double s = Math.Round(EdgeToPerimeter(edge, fraction));
+        RectangleF railBounds;
+        int cornerIndex;
+        ComputeCollapsedRailInfo(s, RailThickness, out railBounds, out cornerIndex);
+        ClampFreeCenter(
+            railBounds.Left + railBounds.Width * 0.5,
+            railBounds.Top + railBounds.Height * 0.5,
+            Vertical, out cx, out cy);
+    }
+
+    Edge ChooseOpenEdge(double cx, double cy, bool vertical)
+    {
+        if (vertical) {
+            double spaceLeft = cx - area.Left;
+            double spaceRight = area.Right - cx;
+            if (Math.Abs(spaceLeft - spaceRight) <= 1.0 && (edge == Edge.Left || edge == Edge.Right))
+                return edge;
+            return spaceLeft >= spaceRight ? Edge.Right : Edge.Left;
+        }
+        double spaceAbove = cy - area.Top;
+        double spaceBelow = area.Bottom - cy;
+        if (Math.Abs(spaceAbove - spaceBelow) <= 1.0 && (edge == Edge.Top || edge == Edge.Bottom))
+            return edge;
+        return spaceBelow >= spaceAbove ? Edge.Top : Edge.Bottom;
+    }
+
+    static GraphicsPath BuildFreeGripScreenPath(RectangleF railBounds, float halfLen, bool vertical)
+    {
+        var path = new GraphicsPath();
+        float cx = railBounds.Left + railBounds.Width * 0.5f;
+        float cy = railBounds.Top + railBounds.Height * 0.5f;
+        if (vertical) {
+            float len = Math.Min(halfLen, Math.Max(1f, railBounds.Height * 0.5f - 4f));
+            path.AddLine(cx, cy - len, cx, cy + len);
+        } else {
+            float len = Math.Min(halfLen, Math.Max(1f, railBounds.Width * 0.5f - 4f));
+            path.AddLine(cx - len, cy, cx + len, cy);
+        }
+        return path;
+    }
+
     void ComputeCollapsedRailInfo(double s, float thickness, out RectangleF railBounds, out int cornerIndex)
     {
         double w = AreaWidth, h = AreaHeight;
-        double maxLen = Math.Min(RailLength, Math.Min(w, h) * 1.5);
-        double t = Math.Min(thickness, Math.Min(w, h) * 0.45);
+        double minDim = Math.Min(w, h);
+        double maxLen = Math.Min(RailLength, minDim * 1.5);
+        double t = Math.Min(thickness, minDim * 0.45);
+        if (freeMode) {
+            bool vertical = Vertical;
+            double barW = vertical ? t : maxLen;
+            double barH = vertical ? maxLen : t;
+            double baseHalfT = Math.Min(RailThickness, minDim * 0.45) * 0.5;
+            double cx, cy;
+            ClampFreeCenter(freeCenterX, freeCenterY, vertical, out cx, out cy);
+            double left;
+            if (vertical && cx >= area.Right - baseHalfT - 0.5) left = area.Right - barW;
+            else if (vertical && cx <= area.Left + baseHalfT + 0.5) left = area.Left;
+            else left = Math.Max(area.Left, Math.Min(area.Right - barW, cx - barW * 0.5));
+            double top;
+            if (!vertical && cy >= area.Bottom - baseHalfT - 0.5) top = area.Bottom - barH;
+            else if (!vertical && cy <= area.Top + baseHalfT + 0.5) top = area.Top;
+            else top = Math.Max(area.Top, Math.Min(area.Bottom - barH, cy - barH * 0.5));
+            railBounds = new RectangleF((float)left, (float)top, (float)barW, (float)barH);
+            cornerIndex = -1;
+            return;
+        }
         double half = maxLen * 0.5;
         double coreLen = Math.Max(1.0, maxLen - 2.0 * t);
 
@@ -449,17 +540,35 @@ sealed partial class Shelf
 
         int x, y;
         if (!vertical) {
-            int cx = area.Left + (int)Math.Round(fraction * area.Width);
+            int cx = freeMode
+                ? (int)Math.Round(railBounds.Left + railBounds.Width * 0.5f)
+                : area.Left + (int)Math.Round(fraction * area.Width);
             x = Math.Max(area.Left, Math.Min(area.Right - totalW, cx - totalW / 2));
             if (railBounds.Left <= area.Left + 0.5f && x > area.Left) x = area.Left;
             else if (railBounds.Right >= area.Right - 0.5f && x + totalW < area.Right) x = area.Right - totalW;
-            y = edge == Edge.Top ? area.Top : area.Bottom - totalH;
+            if (freeMode) {
+                int rawY = edge == Edge.Top
+                    ? (int)Math.Round(railBounds.Top)
+                    : (int)Math.Round(railBounds.Bottom) - totalH;
+                y = Math.Max(area.Top, Math.Min(area.Bottom - totalH, rawY));
+            } else {
+                y = edge == Edge.Top ? area.Top : area.Bottom - totalH;
+            }
         } else {
-            int cy = area.Top + (int)Math.Round(fraction * area.Height);
+            int cy = freeMode
+                ? (int)Math.Round(railBounds.Top + railBounds.Height * 0.5f)
+                : area.Top + (int)Math.Round(fraction * area.Height);
             y = Math.Max(area.Top, Math.Min(area.Bottom - totalH, cy - totalH / 2));
             if (railBounds.Top <= area.Top + 0.5f && y > area.Top) y = area.Top;
             else if (railBounds.Bottom >= area.Bottom - 0.5f && y + totalH < area.Bottom) y = area.Bottom - totalH;
-            x = edge == Edge.Left ? area.Left : area.Right - totalW;
+            if (freeMode) {
+                int rawX = edge == Edge.Left
+                    ? (int)Math.Round(railBounds.Left)
+                    : (int)Math.Round(railBounds.Right) - totalW;
+                x = Math.Max(area.Left, Math.Min(area.Right - totalW, rawX));
+            } else {
+                x = edge == Edge.Left ? area.Left : area.Right - totalW;
+            }
         }
         return new RectangleF(x, y, totalW, totalH);
     }
@@ -602,7 +711,17 @@ sealed partial class Shelf
         int cards = Math.Max(0, Math.Min(3, CardCount));
         float clampedOpen = (float)Math.Max(0.0, Math.Min(1.0, openness));
 
-        if (railPath != null && lastArrangeArea == area && lastArrangeS == s &&
+        if (freeMode) {
+            ClampFreeCenter(freeCenterX, freeCenterY, Vertical, out freeCenterX, out freeCenterY);
+            if (clampedOpen <= 0.001f)
+                edge = ChooseOpenEdge(freeCenterX, freeCenterY, Vertical);
+        }
+
+        bool samePos = freeMode
+            ? (lastArrangeFreeMode && Math.Abs(lastArrangeFreeX - freeCenterX) < 0.01 && Math.Abs(lastArrangeFreeY - freeCenterY) < 0.01)
+            : (!lastArrangeFreeMode && lastArrangeS == s);
+
+        if (railPath != null && lastArrangeArea == area && samePos &&
             lastArrangeCards == cards && lastArrangeEdge == edge && lastArrangeOpen == clampedOpen) {
             return;
         }
@@ -623,43 +742,54 @@ sealed partial class Shelf
 
         if (!morphing) {
             if (railPath != null && cards == 0 && lastArrangeCards == 0 && lastArrangeArea == area &&
-                lastArrangeS == s && clampedOpen > 0f && clampedOpen < 1f &&
+                samePos && clampedOpen > 0f && clampedOpen < 1f &&
                 Math.Abs(thickness - lastThickness) < 0.25f) {
                 lastArrangeOpen = clampedOpen;
                 return;
             }
-            isStraight = TryGetStraightCollapsedEdge(s, thickness, out straightEdge, out straightU);
-            if (isStraight && railPath != null && gripPath != null && !lastRailRect.IsEmpty &&
-                lastStraightEdge == straightEdge && lastArrangeArea == area &&
-                thickness == lastThickness && (IsHandleCreated || Bounds == lastRailRect)) {
-                int du = (int)Math.Round(straightU - lastStraightU);
-                int dx = 0, dy = 0;
-                switch (straightEdge) {
-                    case 0: dx = du; break;
-                    case 1: dy = du; break;
-                    case 2: dx = -du; break;
-                    default: dy = -du; break;
+            if (freeMode) {
+                RectangleF railBounds;
+                int freeCorner;
+                ComputeCollapsedRailInfo(s, thickness, out railBounds, out freeCorner);
+                screenRail = BuildEdgeFlushRoundedRect(railBounds, area, thickness);
+                screenGrip = BuildFreeGripScreenPath(railBounds, GripHalfLength, Vertical);
+                totalBounds = Rectangle.Intersect(EnclosingRect(railBounds), area);
+                if (totalBounds.IsEmpty) totalBounds = EnclosingRect(railBounds);
+            } else {
+                isStraight = TryGetStraightCollapsedEdge(s, thickness, out straightEdge, out straightU);
+                if (isStraight && railPath != null && gripPath != null && !lastRailRect.IsEmpty &&
+                    lastStraightEdge == straightEdge && lastArrangeArea == area &&
+                    thickness == lastThickness && (IsHandleCreated || Bounds == lastRailRect)) {
+                    int du = (int)Math.Round(straightU - lastStraightU);
+                    int dx = 0, dy = 0;
+                    switch (straightEdge) {
+                        case 0: dx = du; break;
+                        case 1: dy = du; break;
+                        case 2: dx = -du; break;
+                        default: dy = -du; break;
+                    }
+                    Rectangle nextBounds = new Rectangle(lastRailRect.X + dx, lastRailRect.Y + dy, lastRailRect.Width, lastRailRect.Height);
+                    bool visualChanged = clampedOpen != lastArrangeOpen || cards != lastArrangeCards;
+                    lastArrangeS = s;
+                    lastArrangeCards = cards;
+                    lastArrangeEdge = edge;
+                    lastArrangeOpen = clampedOpen;
+                    lastArrangeFreeMode = false;
+                    lastRailRect = nextBounds;
+                    lastStraightU = straightU;
+                    if (!IsHandleCreated) {
+                        if (dx != 0 || dy != 0)
+                            Bounds = nextBounds;
+                    } else if (dx != 0 || dy != 0 || visualChanged) {
+                        PresentFrame();
+                    }
+                    return;
                 }
-                Rectangle nextBounds = new Rectangle(lastRailRect.X + dx, lastRailRect.Y + dy, lastRailRect.Width, lastRailRect.Height);
-                bool visualChanged = clampedOpen != lastArrangeOpen || cards != lastArrangeCards;
-                lastArrangeS = s;
-                lastArrangeCards = cards;
-                lastArrangeEdge = edge;
-                lastArrangeOpen = clampedOpen;
-                lastRailRect = nextBounds;
-                lastStraightU = straightU;
-                if (!IsHandleCreated) {
-                    if (dx != 0 || dy != 0)
-                        Bounds = nextBounds;
-                } else if (dx != 0 || dy != 0 || visualChanged) {
-                    PresentFrame();
-                }
-                return;
+                screenRail = BuildRailScreenPath(s, RailLength, thickness);
+                screenGrip = BuildGripScreenPath(s, GripHalfLength, thickness * 0.5f);
+                totalBounds = Rectangle.Intersect(EnclosingRect(screenRail.GetBounds()), area);
+                if (totalBounds.IsEmpty) totalBounds = EnclosingRect(screenRail.GetBounds());
             }
-            screenRail = BuildRailScreenPath(s, RailLength, thickness);
-            screenGrip = BuildGripScreenPath(s, GripHalfLength, thickness * 0.5f);
-            totalBounds = Rectangle.Intersect(EnclosingRect(screenRail.GetBounds()), area);
-            if (totalBounds.IsEmpty) totalBounds = EnclosingRect(screenRail.GetBounds());
         } else {
             RectangleF railBounds;
             ComputeCollapsedRailInfo(s, RailThickness, out railBounds, out cornerIndex);
@@ -688,7 +818,7 @@ sealed partial class Shelf
 
             bool needGrip = clampedOpen < 0.18f;
             if (railPath != null && lastArrangeArea == area && lastArrangeCards == cards &&
-                lastArrangeEdge == edge && lastArrangeS == s && totalBounds == lastRailRect &&
+                lastArrangeEdge == edge && samePos && totalBounds == lastRailRect &&
                 cornerIndex == lastCornerIndex && Math.Abs(armT - lastArmT) < 0.015f &&
                 !needGrip && gripPath == null && clampedOpen > 0.18f && clampedOpen < 1f) {
                 lastArrangeOpen = clampedOpen;
@@ -701,8 +831,11 @@ sealed partial class Shelf
                 ? BuildCornerMorphPath(morphedRect, cornerIndex, RailThickness, armT)
                 : BuildEdgeFlushRoundedRect(morphedRect, area, RailThickness);
 
-            if (needGrip)
-                screenGrip = BuildGripScreenPath(s, GripHalfLength, RailThickness * 0.5f);
+            if (needGrip) {
+                screenGrip = freeMode
+                    ? BuildFreeGripScreenPath(railBounds, GripHalfLength, Vertical)
+                    : BuildGripScreenPath(s, GripHalfLength, RailThickness * 0.5f);
+            }
         }
 
         if (!IsHandleCreated) {
@@ -756,6 +889,9 @@ sealed partial class Shelf
         lastArrangeCards = cards;
         lastArrangeEdge = edge;
         lastArrangeOpen = clampedOpen;
+        lastArrangeFreeMode = freeMode;
+        lastArrangeFreeX = freeCenterX;
+        lastArrangeFreeY = freeCenterY;
         lastRailRect = actualBounds;
         lastThickness = thickness;
         lastArmT = armT;
@@ -772,8 +908,124 @@ sealed partial class Shelf
             PresentFrame();
     }
 
+    bool TryCornerWrapAtBoundary(Point pt, double maxLen, out double cornerS)
+    {
+        cornerS = 0.0;
+        double halfLen = maxLen * 0.5;
+        double w = AreaWidth, h = AreaHeight;
+        bool ptrAtLeft = pt.X <= area.Left;
+        bool ptrAtRight = pt.X >= area.Right - 1;
+        bool ptrAtTop = pt.Y <= area.Top;
+        bool ptrAtBottom = pt.Y >= area.Bottom - 1;
+        if (!ptrAtLeft && !ptrAtRight && !ptrAtTop && !ptrAtBottom)
+            return false;
+
+        double px = Math.Max(area.Left, Math.Min(area.Right - 1, pt.X));
+        double py = Math.Max(area.Top, Math.Min(area.Bottom - 1, pt.Y));
+        double dLeft = px - area.Left;
+        double dRight = (area.Right - 1) - px;
+        double dTop = py - area.Top;
+        double dBottom = (area.Bottom - 1) - py;
+
+        if ((ptrAtTop || ptrAtLeft) && dLeft <= halfLen && dTop <= halfLen) {
+            if (ptrAtTop && ptrAtLeft) cornerS = 0.0;
+            else if (ptrAtTop) cornerS = dLeft;
+            else cornerS = 2.0 * w + 2.0 * h - dTop;
+            return true;
+        }
+        if ((ptrAtTop || ptrAtRight) && dRight <= halfLen && dTop <= halfLen) {
+            if (ptrAtTop && ptrAtRight) cornerS = w;
+            else if (ptrAtTop) cornerS = w - dRight;
+            else cornerS = w + dTop;
+            return true;
+        }
+        if ((ptrAtBottom || ptrAtRight) && dRight <= halfLen && dBottom <= halfLen) {
+            if (ptrAtBottom && ptrAtRight) cornerS = w + h;
+            else if (ptrAtRight) cornerS = w + h - dBottom;
+            else cornerS = w + h + dRight;
+            return true;
+        }
+        if ((ptrAtBottom || ptrAtLeft) && dLeft <= halfLen && dBottom <= halfLen) {
+            if (ptrAtBottom && ptrAtLeft) cornerS = 2.0 * w + h;
+            else if (ptrAtBottom) cornerS = 2.0 * w + h - dLeft;
+            else cornerS = 2.0 * w + h + dBottom;
+            return true;
+        }
+        return false;
+    }
+
+    void MoveFree(Point pt, Point target)
+    {
+        Rectangle targetArea = Screen.FromPoint(pt).WorkingArea;
+        if (targetArea != area)
+            area = targetArea;
+
+        bool vertical = Vertical;
+        double minDim = Math.Min(AreaWidth, AreaHeight);
+        double maxLen = Math.Min(RailLength, minDim * 1.5);
+        double t = Math.Min(RailThickness, minDim * 0.45);
+
+        double cornerS;
+        if (TryCornerWrapAtBoundary(pt, maxLen, out cornerS)) {
+            Edge nextEdge;
+            double nextFrac;
+            PerimeterToEdge(cornerS, out nextEdge, out nextFrac);
+            freeMode = false;
+            edge = nextEdge;
+            fraction = nextFrac;
+            Arrange();
+            return;
+        }
+
+        double halfW = (vertical ? t : maxLen) * 0.5;
+        double halfH = (vertical ? maxLen : t) * 0.5;
+
+        double cx, cy;
+        ClampFreeCenter(target.X, target.Y, vertical, out cx, out cy);
+
+        bool ptrAtLeft = pt.X <= area.Left;
+        bool ptrAtRight = pt.X >= area.Right - 1;
+        bool ptrAtTop = pt.Y <= area.Top;
+        bool ptrAtBottom = pt.Y >= area.Bottom - 1;
+
+        if (vertical) {
+            bool barAtLeftOrRight = (cx <= area.Left + halfW + 0.5) || (cx >= area.Right - halfW - 0.5);
+            if (!barAtLeftOrRight && (ptrAtTop || ptrAtBottom) && !ptrAtLeft && !ptrAtRight) {
+                edge = ptrAtTop ? Edge.Top : Edge.Bottom;
+                vertical = false;
+                halfW = maxLen * 0.5;
+                halfH = t * 0.5;
+                ClampFreeCenter(target.X, ptrAtTop ? area.Top + halfH : area.Bottom - halfH, false, out cx, out cy);
+                grabOffsetX = cx - pt.X;
+                grabOffsetY = cy - pt.Y;
+            }
+        } else {
+            bool barAtTopOrBottom = (cy <= area.Top + halfH + 0.5) || (cy >= area.Bottom - halfH + 0.5);
+            if (!barAtTopOrBottom && (ptrAtLeft || ptrAtRight) && !ptrAtTop && !ptrAtBottom) {
+                edge = ptrAtLeft ? Edge.Left : Edge.Right;
+                vertical = true;
+                halfW = t * 0.5;
+                halfH = maxLen * 0.5;
+                ClampFreeCenter(ptrAtLeft ? area.Left + halfW : area.Right - halfW, target.Y, true, out cx, out cy);
+                grabOffsetX = cx - pt.X;
+                grabOffsetY = cy - pt.Y;
+            }
+        }
+
+        freeMode = true;
+        freeCenterX = cx;
+        freeCenterY = cy;
+        fraction = vertical
+            ? Math.Max(0.0, Math.Min(1.0, (cy - area.Top) / AreaHeight))
+            : Math.Max(0.0, Math.Min(1.0, (cx - area.Left) / AreaWidth));
+        if (openness <= 0.001)
+            edge = ChooseOpenEdge(cx, cy, vertical);
+        Arrange();
+    }
+
     void MoveTo(Point pt)
     {
+        freeMode = false;
         if (!area.Contains(pt))
             area = Screen.FromPoint(pt).WorkingArea;
         UpdatePerimeterFromPoint(pt);

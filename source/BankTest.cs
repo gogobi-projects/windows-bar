@@ -1,11 +1,38 @@
 using System;
+using System.Collections.Generic;
+using System.Collections.Specialized;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading.Tasks;
 
 class Test
 {
+    sealed class SimulatedDataObject : Bank.IPasteDataObject
+    {
+        readonly Dictionary<string, object> entries = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+
+        public SimulatedDataObject Set(string format, object value)
+        {
+            entries[format] = value;
+            return this;
+        }
+
+        public bool GetDataPresent(string format, bool autoConvert)
+        {
+            object val;
+            return entries.TryGetValue(format, out val) && val != null;
+        }
+
+        public object GetData(string format, bool autoConvert)
+        {
+            object val;
+            return entries.TryGetValue(format, out val) ? val : null;
+        }
+    }
+
     static void Assert(bool condition, string message)
     {
         if (!condition) throw new Exception(message);
@@ -280,5 +307,118 @@ class Test
         Assert(keepEntry.Exists && bank.Load().Any(x => x.FullName == keepEntry.FullName), "unmarked active entry still intact after ClearArchive");
 
         Console.WriteLine("PASS desktop duplicates, folder clones, concurrency, failure preservation, path-stable archive, restore, collisions, 24h grace and reparse guard");
+
+        RunPasteTests();
+    }
+
+    static void RunPasteTests()
+    {
+        string test = Directory.CreateDirectory("work/paste-test-" + Guid.NewGuid().ToString("N")).FullName;
+        string root = Path.Combine(test, "bank");
+        var bank = new Bank(root);
+
+        // 1. FileDrop files and folders (prefer FileDrop even when text is also present)
+        string fileSrc = Path.Combine(test, "drop-file.txt");
+        File.WriteAllText(fileSrc, "file-payload");
+        string dirSrc = Directory.CreateDirectory(Path.Combine(test, "DropFolder")).FullName;
+        File.WriteAllText(Path.Combine(dirSrc, "nested.txt"), "folder-payload");
+
+        var dropAndText = new SimulatedDataObject()
+            .Set("FileDrop", new string[] { "", fileSrc, null, dirSrc })
+            .Set("UnicodeText", "should not become text item");
+        var pastedDrop = bank.AddPaste(dropAndText);
+        Assert(pastedDrop.Length == 2, "FileDrop prefers files/folders over text");
+        Assert(pastedDrop[0] is FileInfo && pastedDrop[0].Name == "drop-file.txt" &&
+            File.ReadAllText(pastedDrop[0].FullName) == "file-payload", "pasted file content intact");
+        Assert(pastedDrop[1] is DirectoryInfo && pastedDrop[1].Name == "DropFolder" &&
+            File.ReadAllText(Path.Combine(pastedDrop[1].FullName, "nested.txt")) == "folder-payload", "pasted folder intact");
+
+        // StringCollection FileDrop shape
+        string colFile = Path.Combine(test, "col.bin");
+        File.WriteAllBytes(colFile, new byte[] { 1, 2, 3 });
+        var dropCol = new StringCollection();
+        dropCol.Add(colFile);
+        var pastedCol = bank.AddPaste(new SimulatedDataObject().Set("FileDrop", dropCol));
+        Assert(pastedCol.Length == 1 && pastedCol[0].Name == "col.bin", "StringCollection FileDrop supported");
+
+        // 2. Plain text including Unicode & multiline -> standalone UTF-8 .txt with readable timestamped name
+        string unicodeMultiline = "First line \u00E9\u00E0\u00FC\r\nSecond line \u4E16\u754C \u041F\u0440\u0438\u0432\u0435\u0442\nThird line \uD83D\uDE80";
+        var textObj = new SimulatedDataObject().Set("UnicodeText", unicodeMultiline);
+        var pastedText = bank.AddPaste(textObj);
+        Assert(pastedText.Length == 1 && pastedText[0] is FileInfo, "UnicodeText creates single file");
+        FileInfo txtFile = (FileInfo)pastedText[0];
+        Assert(string.Equals(txtFile.Extension, ".txt", StringComparison.OrdinalIgnoreCase), "text item has .txt extension");
+        Assert(txtFile.Name.StartsWith("Text ", StringComparison.Ordinal) && txtFile.Name.Length >= 28, "text item has readable timestamped name: " + txtFile.Name);
+        Assert(File.ReadAllText(txtFile.FullName, Encoding.UTF8) == unicodeMultiline, "UTF-8 multiline Unicode content preserved");
+        byte[] rawBytes = File.ReadAllBytes(txtFile.FullName);
+        Assert(Encoding.UTF8.GetString(rawBytes) == unicodeMultiline, "standalone UTF-8 bytes match");
+
+        // Fallback to DataFormats.Text when UnicodeText absent
+        var ansiTextObj = new SimulatedDataObject().Set("Text", "plain ansi line");
+        var pastedAnsi = bank.AddPaste(ansiTextObj);
+        Assert(pastedAnsi.Length == 1 && File.ReadAllText(pastedAnsi[0].FullName, Encoding.UTF8) == "plain ansi line", "Text format fallback works");
+
+        // 3. Unique timestamped names on rapid sequential + concurrent pastes
+        var seqNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < 5; i++)
+        {
+            var item = bank.AddText("seq-" + i);
+            Assert(seqNames.Add(item.Name), "sequential text paste produced duplicate name: " + item.Name);
+        }
+        var parallelNames = new string[12];
+        Parallel.For(0, parallelNames.Length, i =>
+        {
+            var item = bank.AddText("parallel-" + i);
+            parallelNames[i] = item.Name;
+        });
+        Assert(parallelNames.Distinct(StringComparer.OrdinalIgnoreCase).Count() == parallelNames.Length, "concurrent text pastes have unique names");
+
+        // Reload durability of pasted text items
+        var reloaded = new Bank(root).Load();
+        Assert(reloaded.Any(x => x.Name == txtFile.Name && File.ReadAllText(x.FullName, Encoding.UTF8) == unicodeMultiline),
+            "pasted text item persists across reload");
+
+        // Export + archive/restore compatibility for pasted text item
+        string desktop = Directory.CreateDirectory(Path.Combine(test, "desktop")).FullName;
+        string exportedTxt = Export.CopyUniqueAtomic(txtFile, desktop);
+        Assert(File.ReadAllText(exportedTxt, Encoding.UTF8) == unicodeMultiline, "exported pasted text preserves UTF-8 content");
+        var archivedTxt = bank.Archive(txtFile);
+        Assert(!bank.Load().Any(x => x.FullName == txtFile.FullName), "archived pasted text hidden from Load");
+        var restoredTxt = bank.Restore(archivedTxt);
+        Assert(bank.Load().Any(x => x.FullName == restoredTxt.FullName), "restored pasted text back in bank");
+
+        // 4. Empty or unsupported clipboard formats are no-ops
+        Assert(bank.AddPaste(null).Length == 0, "null data object is no-op");
+        Assert(bank.AddPaste(new SimulatedDataObject()).Length == 0, "empty data object is no-op");
+        Assert(bank.AddPaste(new SimulatedDataObject().Set("UnicodeText", "")).Length == 0, "empty string text is no-op");
+        Assert(bank.AddPaste(new SimulatedDataObject().Set("Bitmap", new object())).Length == 0, "unsupported format is no-op");
+
+        // 5. Locked clipboard retry simulation (no real clipboard touched)
+        int attempts = 0;
+        var retriedPayload = Bank.ReadPastePayloadWithRetry(delegate
+        {
+            attempts++;
+            if (attempts < 3) throw new ExternalException("CLIPBRD_E_CANT_OPEN", unchecked((int)0x800401D0));
+            return new SimulatedDataObject().Set("UnicodeText", "recovered after lock");
+        }, 5, 1);
+        Assert(attempts == 3 && retriedPayload != null && retriedPayload.Text == "recovered after lock", "locked clipboard retry succeeds");
+
+        int failAttempts = 0;
+        bool threwExternal = false;
+        try
+        {
+            Bank.ReadPastePayloadWithRetry(delegate
+            {
+                failAttempts++;
+                throw new ExternalException("CLIPBRD_E_CANT_OPEN", unchecked((int)0x800401D0));
+            }, 3, 1);
+        }
+        catch (ExternalException)
+        {
+            threwExternal = true;
+        }
+        Assert(threwExternal && failAttempts == 3, "locked clipboard throws after max retry attempts");
+
+        Console.WriteLine("PASS simulated DataObject paste, FileDrop priority, UTF-8 Unicode multiline, unique timestamped names, and locked clipboard retry");
     }
 }
