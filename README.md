@@ -2,7 +2,17 @@
 
 A small black shelf for the edge of your Windows desktop. Drag the bar along an edge or leave it wrapped around a corner. When the shelf is open, drag its black margin to move it. The shelf shrinks as you drag. Hover to browse colored icons on a black panel and use the scrollbar to see more.
 
-## Build and run
+## Install on Windows
+
+[**Download File Bank for Windows**](https://github.com/gogobi-projects/windows-bar/releases/latest/download/FileBankSetup.exe)
+
+Open `FileBankSetup.exe`, click **Install**, then **Finish**. File Bank opens at the right edge of your screen. To open it again, search for **File Bank** in the Start menu.
+
+Requires 64-bit Windows 10 or 11 with .NET Framework 4.x. Setup installs for your Windows account without administrator access.
+
+To update, right-click the shelf and choose **Exit File Bank**, then run the latest setup. Your saved files and shelf settings stay in `%LOCALAPPDATA%\Programs\FileBank\FileBankData`. To uninstall, exit File Bank and remove it from **Settings → Apps**. Uninstalling keeps the data folder.
+
+## Build from source
 
 On 64-bit Windows with .NET Framework 4.x, open Windows PowerShell in the repository root and run
 
@@ -15,6 +25,8 @@ cd source
 Run `.\verify.ps1` from the same directory after building to check storage, drag and drop, scrolling, and docking. The UI tests briefly show a separate shelf and save test files under `source\work`.
 
 To check that icons stay anchored as the panel opens, run `..\perf\reveal.ps1 -Exe .\FileBank.exe` from the source directory. This test uses a temporary bank and checks the rendered pixels on all four edges.
+
+To publish an installer for a new version, push a tag such as `v0.2.0`. GitHub Actions builds and checks the installer before attaching it to a release.
 
 ## Usage and completion alerts
 
