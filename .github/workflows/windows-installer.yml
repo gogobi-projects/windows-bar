@@ -1,0 +1,106 @@
+name: Windows installer
+
+on:
+  pull_request:
+  push:
+    tags:
+      - 'v*'
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Inno Setup
+        shell: pwsh
+        run: |
+          $compilerSetup = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $compilerSetup
+          $expectedHash = 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
+          if ((Get-FileHash -LiteralPath $compilerSetup).Hash -ne $expectedHash) {
+            throw 'Inno Setup download failed its checksum check.'
+          }
+          $compilerDir = Join-Path $env:RUNNER_TEMP 'FileBank-InnoSetup'
+          $compilerInstall = Start-Process -FilePath $compilerSetup -ArgumentList "/PORTABLE=1 /CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /NOICONS /DIR=`"$compilerDir`"" -WindowStyle Hidden -Wait -PassThru
+          if ($compilerInstall.ExitCode -ne 0) {
+            throw "Inno Setup installation exited with code $($compilerInstall.ExitCode)."
+          }
+          "FILEBANK_ISCC=$(Join-Path $compilerDir 'ISCC.exe')" >> $env:GITHUB_ENV
+
+      - name: Build setup
+        shell: pwsh
+        run: |
+          $version = '0.0.0'
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -notmatch '^v(\d+\.\d+\.\d+)$') {
+              throw 'Use a version tag in the form v1.2.3.'
+            }
+            $version = $Matches[1]
+          }
+          $app = Join-Path $env:GITHUB_WORKSPACE 'installer\work\FileBank.exe'
+          powershell.exe -NoProfile -File ./source/build.ps1 -Out $app
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:FILEBANK_ISCC "/DAppVersion=$version" ./installer/FileBank.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check install, update, and uninstall
+        shell: pwsh
+        run: |
+          $setup = (Resolve-Path ./installer/work/FileBankSetup.exe).Path
+          $expectedApp = Join-Path $env:LOCALAPPDATA 'Programs\FileBank\FileBank.exe'
+          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'File Bank.lnk'
+          $arguments = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-'
+          $install = Start-Process $setup $arguments -WindowStyle Hidden -Wait -PassThru
+          if ($install.ExitCode -ne 0 -or !(Test-Path -LiteralPath $expectedApp)) {
+            throw "File Bank installation failed (exit code $($install.ExitCode))."
+          }
+          $shell = New-Object -ComObject WScript.Shell
+          if (!(Test-Path -LiteralPath $shortcut) -or $shell.CreateShortcut($shortcut).TargetPath -ne $expectedApp) {
+            throw 'Setup did not create the expected Start menu shortcut.'
+          }
+          $dataDir = New-Item -ItemType Directory (Join-Path (Split-Path -Parent $expectedApp) 'FileBankData')
+          $sample = Join-Path $dataDir.FullName 'saved.txt'
+          Set-Content -LiteralPath $sample 'Keep my data'
+          $update = Start-Process $setup $arguments -WindowStyle Hidden -Wait -PassThru
+          if ($update.ExitCode -ne 0 -or (Get-Content -LiteralPath $sample -Raw).Trim() -ne 'Keep my data') {
+            throw "File Bank update failed (exit code $($update.ExitCode))."
+          }
+          $uninstaller = Join-Path (Split-Path -Parent $expectedApp) 'unins000.exe'
+          $uninstall = Start-Process $uninstaller '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -WindowStyle Hidden -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0 -or (Test-Path -LiteralPath $expectedApp) -or (Test-Path -LiteralPath $shortcut) -or (Get-Content -LiteralPath $sample -Raw).Trim() -ne 'Keep my data') {
+            throw "File Bank uninstall failed (exit code $($uninstall.ExitCode))."
+          }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: FileBankSetup
+          path: installer/work/FileBankSetup.exe
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: FileBankSetup
+
+      - name: Publish setup to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" FileBankSetup.exe \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "File Bank $GITHUB_REF_NAME" \
+            --notes "Download and run FileBankSetup.exe to install File Bank on Windows."
