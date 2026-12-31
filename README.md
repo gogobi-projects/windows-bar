@@ -22,6 +22,10 @@ Double-click the tab to expand the usage monitor from the screen edge. Drag the 
 
 Choose + to add an account from T3. Use the current account name to switch accounts or remove one from the monitor. Removing an account keeps you signed in. T3 reports cached limits, so availability and update times depend on the provider. Local Codex and Antigravity sign-ins also work without T3.
 
+Open Tasks in the usage monitor to compare the latest 200 finished runs from local T3. Each delegated run has its own row. Select a task to inspect its token counts. Task labels can include a short excerpt from your prompt, so be mindful when sharing your screen.
+
+Recent sorts by completion time. Fresh ranks uncached input plus output. Total includes cached input as well. Cached tokens are already part of input, and reasoning tokens are already part of output. Partial counts may understate usage. Unavailable means T3 did not supply a count. These numbers measure tokens, not the percentage of a subscription consumed.
+
 When an agent finishes a turn in local T3 or standalone Codex, File Bank shows the agent icon and a short reply preview beside the tab. Right-click the bar and choose Test notification to preview a bubble without running an agent. This checks the display even when alerts are muted. For automatic alerts, enable Agent notifications. Uncheck Show reply previews to keep only the agent name and icon, or uncheck Agent notifications to mute alerts. File Bank checks the local T3 database and Codex session files for new completions. Remote-only sessions and other standalone apps are outside its coverage. Previews can be visible to anyone viewing your screen. A finished reply does not guarantee that a build or task succeeded.
 
 ## Apple Music

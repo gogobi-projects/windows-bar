@@ -98,10 +98,18 @@ internal sealed class ChatPanel : Form
         public string RawText;
     }
 
+    enum PanelMode
+    {
+        Usage,
+        Tasks
+    }
+
     enum HitZone
     {
         None,
         AccountSwitcher,
+        TasksBack,
+        TasksToggle,
         AddButton,
         RefreshButton,
         CloseButton,
@@ -207,12 +215,14 @@ internal sealed class ChatPanel : Form
     readonly Action<string> linkAccountFn;
     readonly Action<string> openInstallPageFn;
     readonly Func<CancellationToken, Task<MiniAccount[]>> listAccountsAsyncFn;
+    readonly Func<CancellationToken, Task<TaskUsageRow[]>> readTaskUsageAsyncFn;
     readonly string settingsFilePath;
 
     readonly Dictionary<string, UsageSnapshot> snapshotCache = new Dictionary<string, UsageSnapshot>(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, MiniAccount> t3AccountsById = new Dictionary<string, MiniAccount>(StringComparer.OrdinalIgnoreCase);
     readonly List<MiniAccount> t3AccountsOrdered = new List<MiniAccount>();
     readonly List<string> visibleIds = new List<string>();
+    readonly TaskUsageView taskView;
 
     readonly Font accountFont;
     readonly Font labelFont;
@@ -228,11 +238,14 @@ internal sealed class ChatPanel : Form
     readonly System.Windows.Forms.Timer refreshTimer;
     readonly System.Windows.Forms.Timer loginWatchTimer;
 
+    readonly Rectangle tasksButtonRect = new Rectangle(PanelWidth - OuterPadding - 134, 17, 54, 24);
     readonly Rectangle addButtonRect = new Rectangle(PanelWidth - OuterPadding - 76, 17, 24, 24);
     readonly Rectangle refreshButtonRect = new Rectangle(PanelWidth - OuterPadding - 50, 17, 24, 24);
     readonly Rectangle closeButtonRect = new Rectangle(PanelWidth - OuterPadding - 24, 17, 24, 24);
     readonly Rectangle bodyRect = new Rectangle(OuterPadding, 62, PanelWidth - OuterPadding * 2, PanelHeight - 62 - 18);
+    readonly Rectangle tasksBodyRect = new Rectangle(OuterPadding, 48, PanelWidth - OuterPadding * 2, PanelHeight - 48 - 14);
 
+    PanelMode panelMode = PanelMode.Usage;
     string selectedId;
     bool t3AccountsLoadedWhileVisible;
     bool t3AccountsLoading;
@@ -244,6 +257,14 @@ internal sealed class ChatPanel : Form
     DateTime inFlightStartedUtc;
     long refreshGeneration;
     CancellationTokenSource activeCts;
+
+    bool isTasksRefreshing;
+    bool tasksLoadedOnce;
+    bool tasksDirty;
+    bool usageStaleWhileInTasks;
+    DateTime tasksInFlightStartedUtc;
+    long tasksRefreshGeneration;
+    CancellationTokenSource tasksCts;
 
     string loginWatchEntryId;
     string loginWatchProvider;
@@ -257,8 +278,10 @@ internal sealed class ChatPanel : Form
 
     ContextMenuStrip activeSwitcherMenu;
     ContextMenuStrip activeAddMenu;
+    ContextMenuStrip activeFilterMenu;
 
     internal event EventHandler UsageUpdated;
+    internal event EventHandler TasksUpdated;
 
     public ChatPanel()
         : this(
@@ -267,12 +290,13 @@ internal sealed class ChatPanel : Form
             MiniQuota.LinkAccount,
             MiniQuota.OpenInstallPage,
             MiniQuota.ListAccountsAsync,
-            GetDefaultSettingsFilePath())
+            GetDefaultSettingsFilePath(),
+            TaskUsage.ReadAsync)
     {
     }
 
     internal ChatPanel(Func<string, CancellationToken, Task<string>> readQuotaAsync)
-        : this(readQuotaAsync, null, null, null, null, null)
+        : this(readQuotaAsync, null, null, null, null, null, null)
     {
     }
 
@@ -281,7 +305,7 @@ internal sealed class ChatPanel : Form
         Func<string, CancellationToken, Task<string>> getAccountStateAsync,
         Action<string> linkAccount,
         Action<string> openInstallPage)
-        : this(readQuotaAsync, getAccountStateAsync, linkAccount, openInstallPage, null, null)
+        : this(readQuotaAsync, getAccountStateAsync, linkAccount, openInstallPage, null, null, null)
     {
     }
 
@@ -292,6 +316,18 @@ internal sealed class ChatPanel : Form
         Action<string> openInstallPage,
         Func<CancellationToken, Task<MiniAccount[]>> listAccountsAsync,
         string settingsPath)
+        : this(readQuotaAsync, getAccountStateAsync, linkAccount, openInstallPage, listAccountsAsync, settingsPath, TaskUsage.ReadAsync)
+    {
+    }
+
+    internal ChatPanel(
+        Func<string, CancellationToken, Task<string>> readQuotaAsync,
+        Func<string, CancellationToken, Task<string>> getAccountStateAsync,
+        Action<string> linkAccount,
+        Action<string> openInstallPage,
+        Func<CancellationToken, Task<MiniAccount[]>> listAccountsAsync,
+        string settingsPath,
+        Func<CancellationToken, Task<TaskUsageRow[]>> readTaskUsageAsync)
     {
         if (readQuotaAsync == null)
         {
@@ -303,6 +339,7 @@ internal sealed class ChatPanel : Form
         linkAccountFn = linkAccount;
         openInstallPageFn = openInstallPage;
         listAccountsAsyncFn = listAccountsAsync;
+        readTaskUsageAsyncFn = readTaskUsageAsync;
         settingsFilePath = string.IsNullOrWhiteSpace(settingsPath) ? null : settingsPath.Trim();
 
         SetStyle(
@@ -324,6 +361,12 @@ internal sealed class ChatPanel : Form
 
         tip = new ToolTip();
         menuRenderer = new DarkMenuRenderer();
+        taskView = new TaskUsageView();
+        taskView.ResolveAccountNameFn = ResolveTaskAccountDisplayName;
+        taskView.RequestInvalidateFn = Invalidate;
+        taskView.RequestRefreshFn = RefreshUsage;
+        taskView.OpenFilterMenuFn = ShowTaskFilterMenu;
+        taskView.UpdateToolTipFn = UpdateToolTip;
 
         refreshTimer = new System.Windows.Forms.Timer();
         refreshTimer.Interval = PeriodicRefreshIntervalMs;
@@ -418,6 +461,36 @@ internal sealed class ChatPanel : Form
     internal bool AddMenuOpen
     {
         get { return activeAddMenu != null && activeAddMenu.Visible; }
+    }
+
+    internal bool FilterMenuOpen
+    {
+        get { return activeFilterMenu != null && activeFilterMenu.Visible; }
+    }
+
+    internal bool IsTasksMode
+    {
+        get { return panelMode == PanelMode.Tasks; }
+    }
+
+    internal bool IsTasksRefreshing
+    {
+        get { return isTasksRefreshing; }
+    }
+
+    internal TaskUsageView TasksView
+    {
+        get { return taskView; }
+    }
+
+    internal void ShowTasksView()
+    {
+        SwitchToTasks();
+    }
+
+    internal void ShowUsageView()
+    {
+        SwitchToUsage();
     }
 
     internal void SelectProvider(string provider)
@@ -621,6 +694,14 @@ internal sealed class ChatPanel : Form
             return;
         }
 
+        if (panelMode == PanelMode.Tasks)
+        {
+            usageStaleWhileInTasks = true;
+            StartTasksRefresh(true);
+            return;
+        }
+
+        tasksDirty = true;
         StartUsageRefresh(true);
     }
 
@@ -666,7 +747,9 @@ internal sealed class ChatPanel : Form
             CloseMenus();
             StopLoginWatch();
             CancelActiveRefresh();
+            CancelTasksRefresh();
             InvalidateVisibleT3Cache();
+            taskView.ClearTransientPointerState();
             pressedZone = HitZone.None;
             hoverZone = HitZone.None;
             UpdateToolTip(string.Empty);
@@ -677,9 +760,14 @@ internal sealed class ChatPanel : Form
     {
         if (keyData == Keys.Escape)
         {
-            if (SwitcherMenuOpen || AddMenuOpen)
+            if (SwitcherMenuOpen || AddMenuOpen || FilterMenuOpen)
             {
                 CloseMenus();
+                return true;
+            }
+            if (panelMode == PanelMode.Tasks && taskView.SubView == TaskSubView.Detail)
+            {
+                taskView.BackToList();
                 return true;
             }
             Hide();
@@ -689,6 +777,38 @@ internal sealed class ChatPanel : Form
         {
             RefreshUsage();
             return true;
+        }
+        if (panelMode == PanelMode.Tasks)
+        {
+            if (keyData == Keys.Tab)
+            {
+                CycleTasksKeyboardFocus(1);
+                return true;
+            }
+            if (keyData == (Keys.Shift | Keys.Tab))
+            {
+                CycleTasksKeyboardFocus(-1);
+                return true;
+            }
+            if ((keyData == Keys.Enter || keyData == Keys.Space) && keyboardFocusActive && focusZone != HitZone.None)
+            {
+                ActivateZone(focusZone);
+                return true;
+            }
+            bool unusedHeaderFocus;
+            if (taskView.HandleKey(keyData, tasksBodyRect, out unusedHeaderFocus))
+            {
+                keyboardFocusActive = true;
+                focusZone = HitZone.None;
+                Invalidate();
+                return true;
+            }
+            if (keyData == Keys.Back && taskView.SubView == TaskSubView.List)
+            {
+                SwitchToUsage();
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
         }
         if (keyData == Keys.Left)
         {
@@ -718,10 +838,36 @@ internal sealed class ChatPanel : Form
         return base.ProcessCmdKey(ref msg, keyData);
     }
 
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        if (panelMode == PanelMode.Tasks)
+        {
+            taskView.HandleMouseWheel(e.Delta);
+        }
+    }
+
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
         HitZone next = HitTest(e.Location);
+        if (panelMode == PanelMode.Tasks && next == HitZone.None)
+        {
+            if (hoverZone != HitZone.None)
+            {
+                hoverZone = HitZone.None;
+                Invalidate();
+            }
+            Cursor bodyCursor;
+            taskView.HandleMouseMove(e.Location, tasksBodyRect, FilterMenuOpen, out bodyCursor);
+            Cursor = bodyCursor;
+            return;
+        }
+
+        if (panelMode == PanelMode.Tasks)
+        {
+            taskView.ClearTransientPointerState();
+        }
         if (next != hoverZone)
         {
             hoverZone = next;
@@ -734,6 +880,10 @@ internal sealed class ChatPanel : Form
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
+        if (panelMode == PanelMode.Tasks)
+        {
+            taskView.ClearTransientPointerState();
+        }
         if (hoverZone != HitZone.None || pressedZone != HitZone.None)
         {
             hoverZone = HitZone.None;
@@ -754,6 +904,13 @@ internal sealed class ChatPanel : Form
 
         keyboardFocusActive = false;
         HitZone zone = HitTest(e.Location);
+        if (panelMode == PanelMode.Tasks && zone == HitZone.None)
+        {
+            taskView.ClearBodyFocus();
+            taskView.HandleMouseDown(e.Location, tasksBodyRect);
+            return;
+        }
+
         if (zone != pressedZone)
         {
             pressedZone = zone;
@@ -766,6 +923,12 @@ internal sealed class ChatPanel : Form
         base.OnMouseUp(e);
         if (e.Button != MouseButtons.Left)
         {
+            return;
+        }
+
+        if (panelMode == PanelMode.Tasks && pressedZone == HitZone.None)
+        {
+            taskView.HandleMouseUp(e.Location, tasksBodyRect);
             return;
         }
 
@@ -783,6 +946,10 @@ internal sealed class ChatPanel : Form
     protected override void OnMouseCaptureChanged(EventArgs e)
     {
         base.OnMouseCaptureChanged(e);
+        if (panelMode == PanelMode.Tasks)
+        {
+            taskView.ClearTransientPointerState();
+        }
         if (pressedZone != HitZone.None)
         {
             pressedZone = HitZone.None;
@@ -801,6 +968,13 @@ internal sealed class ChatPanel : Form
             g.FillRectangle(outerBrush, ClientRectangle);
         }
 
+        if (panelMode == PanelMode.Tasks)
+        {
+            DrawTasksHeader(g);
+            taskView.Paint(g, tasksBodyRect, keyboardFocusActive);
+            return;
+        }
+
         UsageSnapshot snapshot = CurrentSnapshot;
         DrawHeader(g);
         DrawBody(g, snapshot);
@@ -812,7 +986,9 @@ internal sealed class ChatPanel : Form
         {
             CloseMenus();
             CancelActiveRefresh();
+            CancelTasksRefresh();
             InvalidateVisibleT3Cache();
+            taskView.Dispose();
 
             refreshTimer.Tick -= OnPeriodicTick;
             refreshTimer.Stop();
@@ -847,6 +1023,17 @@ internal sealed class ChatPanel : Form
         if (!Visible || IsDisposed || Disposing)
         {
             refreshTimer.Stop();
+            return;
+        }
+
+        if (panelMode == PanelMode.Tasks)
+        {
+            if (isTasksRefreshing &&
+                (DateTime.UtcNow - tasksInFlightStartedUtc).TotalSeconds < StaleTickGuardSeconds)
+            {
+                return;
+            }
+            RefreshUsage();
             return;
         }
 
@@ -928,6 +1115,174 @@ internal sealed class ChatPanel : Form
             {
             }
         }
+    }
+
+    void CancelTasksRefresh()
+    {
+        Interlocked.Increment(ref tasksRefreshGeneration);
+        if (isTasksRefreshing)
+        {
+            tasksDirty = true;
+        }
+        isTasksRefreshing = false;
+
+        CancellationTokenSource cts = tasksCts;
+        tasksCts = null;
+        if (cts != null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    void SwitchToTasks()
+    {
+        if (panelMode == PanelMode.Tasks)
+        {
+            return;
+        }
+        CloseMenus();
+        panelMode = PanelMode.Tasks;
+        hoverZone = HitZone.None;
+        pressedZone = HitZone.None;
+        focusZone = HitZone.None;
+        taskView.ClearBodyFocus();
+        taskView.ClearTransientPointerState();
+        UpdateToolTip(string.Empty);
+
+        if (Visible && listAccountsAsyncFn != null && !t3AccountsLoadedWhileVisible && !t3AccountsLoading)
+        {
+            Task unused = EnsureT3AccountsLoadedAsync(false);
+        }
+
+        if (!tasksLoadedOnce || tasksDirty)
+        {
+            StartTasksRefresh(false);
+        }
+        else
+        {
+            Invalidate();
+        }
+    }
+
+    void SwitchToUsage()
+    {
+        if (panelMode == PanelMode.Usage)
+        {
+            return;
+        }
+        CloseMenus();
+        panelMode = PanelMode.Usage;
+        hoverZone = HitZone.None;
+        pressedZone = HitZone.None;
+        focusZone = HitZone.None;
+        taskView.ClearBodyFocus();
+        taskView.ClearTransientPointerState();
+        UpdateToolTip(string.Empty);
+
+        MonitorEntry current = GetSelectedEntry();
+        bool needUsageRefresh = usageStaleWhileInTasks || (current != null && !snapshotCache.ContainsKey(current.Id));
+        if (needUsageRefresh)
+        {
+            usageStaleWhileInTasks = false;
+            RefreshUsage();
+        }
+        else
+        {
+            Invalidate();
+        }
+    }
+
+    async void StartTasksRefresh(bool force)
+    {
+        CancelTasksRefresh();
+
+        if (readTaskUsageAsyncFn == null)
+        {
+            tasksLoadedOnce = true;
+            tasksDirty = false;
+            taskView.SetError("Task usage reader is unavailable.");
+            Invalidate();
+            return;
+        }
+
+        CancellationTokenSource cts = new CancellationTokenSource();
+        CancellationToken token = cts.Token;
+        tasksCts = cts;
+
+        long gen = Interlocked.Increment(ref tasksRefreshGeneration);
+        isTasksRefreshing = true;
+        tasksInFlightStartedUtc = DateTime.UtcNow;
+        if (!tasksLoadedOnce || taskView.LoadState == TaskLoadState.Idle)
+        {
+            taskView.SetLoading();
+        }
+        Invalidate();
+
+        try
+        {
+            Task<TaskUsageRow[]> task = readTaskUsageAsyncFn(token);
+            TaskUsageRow[] rows = task == null ? new TaskUsageRow[0] : await task;
+
+            if (IsDisposed || Disposing || gen != Interlocked.Read(ref tasksRefreshGeneration) || token.IsCancellationRequested)
+            {
+                return;
+            }
+
+            tasksLoadedOnce = true;
+            tasksDirty = false;
+            taskView.SetRows(rows ?? new TaskUsageRow[0]);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            if (IsDisposed || Disposing || gen != Interlocked.Read(ref tasksRefreshGeneration) || token.IsCancellationRequested)
+            {
+                return;
+            }
+            taskView.SetError(ex.Message);
+        }
+        finally
+        {
+            if (object.ReferenceEquals(tasksCts, cts))
+            {
+                tasksCts = null;
+            }
+            cts.Dispose();
+
+            if (!IsDisposed && !Disposing && gen == Interlocked.Read(ref tasksRefreshGeneration))
+            {
+                isTasksRefreshing = false;
+                Invalidate();
+                EventHandler handler = TasksUpdated;
+                if (handler != null)
+                {
+                    handler(this, EventArgs.Empty);
+                }
+            }
+        }
+    }
+
+    string ResolveTaskAccountDisplayName(string instanceId)
+    {
+        if (string.IsNullOrWhiteSpace(instanceId))
+        {
+            return null;
+        }
+        MiniAccount acct;
+        if (t3AccountsById.TryGetValue(instanceId.Trim(), out acct) && !string.IsNullOrWhiteSpace(acct.Name))
+        {
+            return acct.Name.Trim();
+        }
+        return null;
     }
 
     void InvalidateVisibleT3Cache()
@@ -1312,15 +1667,185 @@ internal sealed class ChatPanel : Form
             });
         }
 
+        DrawTasksTogglePill(g, false);
         DrawIconButton(g, addButtonRect, HitZone.AddButton);
         DrawIconButton(g, refreshButtonRect, HitZone.RefreshButton);
         DrawIconButton(g, closeButtonRect, HitZone.CloseButton);
     }
 
+    void DrawTasksHeader(Graphics g)
+    {
+        if (taskView.SubView == TaskSubView.Detail)
+        {
+            Rectangle backRect = GetTasksBackRect();
+            bool bkHover = hoverZone == HitZone.TasksBack;
+            bool bkPressed = pressedZone == HitZone.TasksBack;
+            bool bkFocused = keyboardFocusActive && focusZone == HitZone.TasksBack;
+
+            if (bkPressed || bkHover || bkFocused)
+            {
+                Color bg = bkPressed ? ColorSurfacePressed : ColorSurfaceHover;
+                using (GraphicsPath path = MakeRoundedRect(backRect, 7f))
+                {
+                    if (bkPressed || bkHover)
+                    {
+                        using (SolidBrush fill = new SolidBrush(bg))
+                        {
+                            g.FillPath(fill, path);
+                        }
+                    }
+                    if (bkFocused)
+                    {
+                        using (Pen focusPen = new Pen(ColorFocusRing, 1f))
+                        {
+                            g.DrawPath(focusPen, path);
+                        }
+                    }
+                }
+            }
+
+            float chevX = backRect.X + 9f;
+            float chevY = backRect.Y + backRect.Height * 0.5f;
+            Color chevColor = (bkHover || bkPressed || bkFocused) ? ColorTextPrimary : ColorTextSecondary;
+            using (Pen chevPen = new Pen(chevColor, 1.5f))
+            {
+                chevPen.StartCap = LineCap.Round;
+                chevPen.EndCap = LineCap.Round;
+                chevPen.LineJoin = LineJoin.Round;
+                g.DrawLines(chevPen, new PointF[]
+                {
+                    new PointF(chevX + 3.5f, chevY - 3.5f),
+                    new PointF(chevX, chevY),
+                    new PointF(chevX + 3.5f, chevY + 3.5f)
+                });
+            }
+
+            Rectangle labelRect = new Rectangle(backRect.X + 18, backRect.Y, Math.Max(24, backRect.Width - 22), backRect.Height);
+            TextRenderer.DrawText(
+                g,
+                "Tasks",
+                accountFont,
+                labelRect,
+                ColorTextPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
+        else
+        {
+            int titleMaxW = tasksButtonRect.Left - OuterPadding - 6;
+            Rectangle titleRect = new Rectangle(OuterPadding, 16, 46, 26);
+            TextRenderer.DrawText(
+                g,
+                "Tasks",
+                accountFont,
+                titleRect,
+                ColorTextPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+            string summaryText = GetTasksHeaderSummary();
+            if (!string.IsNullOrEmpty(summaryText) && titleMaxW > 58)
+            {
+                Rectangle summaryRect = new Rectangle(OuterPadding + 50, 17, titleMaxW - 50, 25);
+                TextRenderer.DrawText(
+                    g,
+                    summaryText,
+                    captionFont,
+                    summaryRect,
+                    ColorTextMuted,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+            }
+        }
+
+        DrawTasksTogglePill(g, true);
+        DrawIconButton(g, addButtonRect, HitZone.AddButton);
+        DrawIconButton(g, refreshButtonRect, HitZone.RefreshButton);
+        DrawIconButton(g, closeButtonRect, HitZone.CloseButton);
+    }
+
+    string GetTasksHeaderSummary()
+    {
+        if (taskView.LoadState == TaskLoadState.Loading && taskView.TotalRowCount == 0)
+        {
+            return "Loading";
+        }
+        if (taskView.LoadState == TaskLoadState.Error && taskView.TotalRowCount == 0)
+        {
+            return "Error";
+        }
+        if (taskView.LoadState == TaskLoadState.Ready)
+        {
+            int count = taskView.VisibleRowTotal;
+            string scopeWord = taskView.RunScope == TaskRunScope.Delegated ? "delegated" : "direct";
+            return count.ToString(CultureInfo.InvariantCulture) + " " + scopeWord;
+        }
+        return string.Empty;
+    }
+
+    void DrawTasksTogglePill(Graphics g, bool inTasksMode)
+    {
+        bool hovered = hoverZone == HitZone.TasksToggle;
+        bool pressed = pressedZone == HitZone.TasksToggle;
+        bool focused = keyboardFocusActive && focusZone == HitZone.TasksToggle;
+
+        Color bg = pressed ? ColorCtaSecondaryPressed : (hovered ? ColorCtaSecondaryHover : ColorCtaSecondaryBg);
+        using (GraphicsPath path = MakeRoundedRect(tasksButtonRect, 7f))
+        {
+            using (SolidBrush fill = new SolidBrush(bg))
+            {
+                g.FillPath(fill, path);
+            }
+            using (Pen border = new Pen(focused ? ColorFocusRing : ColorMenuBorder, focused ? 1.3f : 1f))
+            {
+                g.DrawPath(border, path);
+            }
+        }
+
+        Color fg = (hovered || pressed || focused) ? ColorTextPrimary : ColorTextSecondary;
+        int iconX = tasksButtonRect.X + 7;
+        int cy = tasksButtonRect.Y + tasksButtonRect.Height / 2;
+
+        if (!inTasksMode)
+        {
+            // Small 3-bar task list glyph
+            using (Pen pen = new Pen(fg, 1.3f))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                g.DrawLine(pen, iconX, cy - 3, iconX + 6, cy - 3);
+                g.DrawLine(pen, iconX, cy, iconX + 6, cy);
+                g.DrawLine(pen, iconX, cy + 3, iconX + 4, cy + 3);
+            }
+        }
+        else
+        {
+            // Small 2-bar usage meter glyph
+            using (Pen pen = new Pen(fg, 1.4f))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                g.DrawLine(pen, iconX, cy - 2, iconX + 6, cy - 2);
+                g.DrawLine(pen, iconX, cy + 2, iconX + 4, cy + 2);
+            }
+        }
+
+        Rectangle labelRect = new Rectangle(tasksButtonRect.X + 16, tasksButtonRect.Y, tasksButtonRect.Width - 20, tasksButtonRect.Height);
+        TextRenderer.DrawText(
+            g,
+            inTasksMode ? "Usage" : "Tasks",
+            captionFont,
+            labelRect,
+            ColorTextPrimary,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+    }
+
+    Rectangle GetTasksBackRect()
+    {
+        return new Rectangle(OuterPadding - 6, 16, 68, 26);
+    }
+
     Rectangle GetSwitcherRect()
     {
         string label = GetCurrentHeaderLabel();
-        int maxWidth = addButtonRect.Left - OuterPadding - 4;
+        int maxWidth = tasksButtonRect.Left - OuterPadding - 4;
         Size measured = TextRenderer.MeasureText(
             label,
             accountFont,
@@ -1370,7 +1895,7 @@ internal sealed class ChatPanel : Form
             }
         }
 
-        bool activeRefresh = zone == HitZone.RefreshButton && isRefreshing;
+        bool activeRefresh = zone == HitZone.RefreshButton && (panelMode == PanelMode.Tasks ? isTasksRefreshing : isRefreshing);
         Color iconColor = (hovered || pressed || focused || activeRefresh) ? ColorTextPrimary : ColorTextMuted;
         float cx = rect.X + rect.Width * 0.5f;
         float cy = rect.Y + rect.Height * 0.5f;
@@ -1795,6 +2320,18 @@ internal sealed class ChatPanel : Form
         {
             return HitZone.AddButton;
         }
+        if (tasksButtonRect.Contains(pt))
+        {
+            return HitZone.TasksToggle;
+        }
+        if (panelMode == PanelMode.Tasks)
+        {
+            if (taskView.SubView == TaskSubView.Detail && GetTasksBackRect().Contains(pt))
+            {
+                return HitZone.TasksBack;
+            }
+            return HitZone.None;
+        }
         if (GetSwitcherRect().Contains(pt))
         {
             return HitZone.AccountSwitcher;
@@ -1825,6 +2362,23 @@ internal sealed class ChatPanel : Form
         if (zone == HitZone.AddButton)
         {
             ShowAddMenu();
+            return;
+        }
+        if (zone == HitZone.TasksToggle)
+        {
+            if (panelMode == PanelMode.Tasks)
+            {
+                SwitchToUsage();
+            }
+            else
+            {
+                SwitchToTasks();
+            }
+            return;
+        }
+        if (zone == HitZone.TasksBack)
+        {
+            taskView.BackToList();
             return;
         }
         if (zone == HitZone.AccountSwitcher)
@@ -2127,6 +2681,65 @@ internal sealed class ChatPanel : Form
                 m.Dispose();
             }
         }
+        if (activeFilterMenu != null)
+        {
+            ContextMenuStrip m = activeFilterMenu;
+            activeFilterMenu = null;
+            if (!m.IsDisposed)
+            {
+                m.Close();
+                m.Dispose();
+            }
+        }
+    }
+
+    void ShowTaskFilterMenu(Rectangle anchorRect)
+    {
+        if (FilterMenuOpen)
+        {
+            CloseMenus();
+            return;
+        }
+
+        CloseMenus();
+        ContextMenuStrip menu = CreateDarkMenu();
+
+        int[] counts;
+        List<TaskFilterSpec> options = taskView.BuildFilterOptions(out counts);
+        TaskFilterKind prevKind = TaskFilterKind.All;
+
+        for (int i = 0; i < options.Count; i++)
+        {
+            TaskFilterSpec opt = options[i];
+            if (i > 0 && opt.Kind != prevKind)
+            {
+                menu.Items.Add(new ToolStripSeparator());
+            }
+            prevKind = opt.Kind;
+
+            string text = opt.Kind == TaskFilterKind.All
+                ? ("All providers (" + counts[i].ToString(CultureInfo.InvariantCulture) + ")")
+                : (opt.DisplayLabel + " (" + counts[i].ToString(CultureInfo.InvariantCulture) + ")");
+
+            ToolStripMenuItem item = new ToolStripMenuItem(EscapeMenuText(text));
+            item.Checked = opt.EqualsSpec(taskView.ActiveFilter);
+            TaskFilterSpec captured = opt;
+            item.Click += delegate { taskView.SetFilter(captured); };
+            menu.Items.Add(item);
+        }
+
+        menu.Closed += delegate
+        {
+            if (object.ReferenceEquals(activeFilterMenu, menu))
+            {
+                activeFilterMenu = null;
+                Invalidate();
+            }
+        };
+
+        activeFilterMenu = menu;
+        menu.Show(this, new Point(anchorRect.Left, anchorRect.Bottom + 4));
+        Invalidate();
     }
 
     void MoveEntrySelection(int delta)
@@ -2148,8 +2761,9 @@ internal sealed class ChatPanel : Form
 
     void CycleKeyboardFocus(int delta)
     {
-        List<HitZone> order = new List<HitZone>(5);
+        List<HitZone> order = new List<HitZone>(6);
         order.Add(HitZone.AccountSwitcher);
+        order.Add(HitZone.TasksToggle);
         order.Add(HitZone.AddButton);
         order.Add(HitZone.RefreshButton);
         order.Add(HitZone.CloseButton);
@@ -2171,11 +2785,85 @@ internal sealed class ChatPanel : Form
         Invalidate();
     }
 
+    void CycleTasksKeyboardFocus(int delta)
+    {
+        List<HitZone> headerOrder = new List<HitZone>(5);
+        if (taskView.SubView == TaskSubView.Detail)
+        {
+            headerOrder.Add(HitZone.TasksBack);
+        }
+        headerOrder.Add(HitZone.TasksToggle);
+        headerOrder.Add(HitZone.AddButton);
+        headerOrder.Add(HitZone.RefreshButton);
+        headerOrder.Add(HitZone.CloseButton);
+
+        keyboardFocusActive = true;
+
+        if (taskView.HasFocusInBody)
+        {
+            if (taskView.CycleBodyFocus(delta, tasksBodyRect, false))
+            {
+                focusZone = HitZone.None;
+                Invalidate();
+                return;
+            }
+            focusZone = delta >= 0 ? headerOrder[0] : headerOrder[headerOrder.Count - 1];
+            Invalidate();
+            return;
+        }
+
+        int idx = headerOrder.IndexOf(focusZone);
+        if (idx < 0)
+        {
+            if (delta >= 0)
+            {
+                focusZone = headerOrder[0];
+            }
+            else if (taskView.CycleBodyFocus(delta, tasksBodyRect, true))
+            {
+                focusZone = HitZone.None;
+            }
+            else
+            {
+                focusZone = headerOrder[headerOrder.Count - 1];
+            }
+            Invalidate();
+            return;
+        }
+
+        int nextIdx = idx + (delta >= 0 ? 1 : -1);
+        if (nextIdx < 0 || nextIdx >= headerOrder.Count)
+        {
+            if (taskView.CycleBodyFocus(delta, tasksBodyRect, true))
+            {
+                focusZone = HitZone.None;
+                Invalidate();
+                return;
+            }
+            focusZone = delta >= 0 ? headerOrder[0] : headerOrder[headerOrder.Count - 1];
+            Invalidate();
+            return;
+        }
+
+        focusZone = headerOrder[nextIdx];
+        Invalidate();
+    }
+
     void UpdateToolTipForZone(HitZone zone)
     {
         if (zone == HitZone.AccountSwitcher)
         {
             UpdateToolTip("Switch or remove account");
+            return;
+        }
+        if (zone == HitZone.TasksToggle)
+        {
+            UpdateToolTip(panelMode == PanelMode.Tasks ? "Back to quota usage (Backspace)" : "Recent task token usage");
+            return;
+        }
+        if (zone == HitZone.TasksBack)
+        {
+            UpdateToolTip("Back to task list (Esc / Backspace)");
             return;
         }
         if (zone == HitZone.AddButton)
@@ -2185,7 +2873,7 @@ internal sealed class ChatPanel : Form
         }
         if (zone == HitZone.RefreshButton)
         {
-            UpdateToolTip("Refresh usage (F5)");
+            UpdateToolTip(panelMode == PanelMode.Tasks ? "Refresh tasks (F5)" : "Refresh usage (F5)");
             return;
         }
         if (zone == HitZone.CloseButton)
